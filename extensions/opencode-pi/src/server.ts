@@ -29,11 +29,15 @@ process.on("SIGTERM", stop);
 child.on("exit", (code) => process.exit(code ?? 1));
 child.on("error", (error) => { console.error(String(error)); process.exit(1); });`;
 
-/** A launchable command: an executable plus the arguments that must come first. */
-type LaunchCommand = { command: string; args: string[] };
+/**
+ * A launchable command: an executable plus the arguments that must come first.
+ * A native binary needs none, while an npm/pnpm shim that launches a JavaScript
+ * entrypoint needs `node <cli.js>` in front of `serve`.
+ */
+export type LaunchCommand = { command: string; args: string[] };
 
-function normalizeCommand(command: string | LaunchCommand): LaunchCommand {
-  return typeof command === "string" ? { command, args: [] } : command;
+function normalizeCommand(bin: string | LaunchCommand): LaunchCommand {
+  return typeof bin === "string" ? { command: bin, args: [] } : bin;
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
@@ -73,32 +77,21 @@ export function redactSecret(text: string, secret: string): string {
   return text.split(secret).join("***");
 }
 
+/** `opencode serve` API generation: v1 routes, or the v2 `/api/*` routes. */
+export type CliDialect = "v1" | "v2";
+
 export type OpenCodeServer = {
   bin: string;
   /** Arguments the command needs before `serve`, e.g. the script of a Node-based shim. */
   prefixArgs: string[];
+  dialect: CliDialect;
   url: string;
   authorization: string;
   child: ChildProcess;
-  /** Whether the server was started with `--pure` (OpenCode v1 only). */
-  pure: boolean;
 };
 
+/** v1 events carry `properties`, v2 events carry `data`. */
 export type ServerEvent = { type: string; properties?: any; data?: any };
-
-/** `--pure` exists only in OpenCode v1, so the dialect decides it. */
-export type LaunchOptions = { pure?: boolean };
-
-/**
- * Thrown when the event stream ends before the server's connect frame. The
- * caller can recognize it by type instead of by message text.
- */
-export class EventStreamClosedBeforeConnect extends Error {
-  constructor() {
-    super("OpenCode event stream closed before it connected");
-    this.name = "EventStreamClosedBeforeConnect";
-  }
-}
 
 let server: Promise<OpenCodeServer> | undefined;
 let running: OpenCodeServer | undefined;
@@ -106,23 +99,25 @@ let activeUses = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
 export function launch(
-  requested: string | LaunchCommand,
+  bin: string | LaunchCommand,
   env: NodeJS.ProcessEnv,
   spawnChild: typeof spawn = spawn,
-  options: LaunchOptions = {},
+  dialect: CliDialect = "v1",
 ): Promise<OpenCodeServer> {
-  const command = normalizeCommand(requested);
+  const { command, args } = normalizeCommand(bin);
   const password = randomBytes(24).toString("hex");
-  const pure = options.pure ?? true;
   const child = spawnChild(process.execPath, ["-e", WATCHDOG], {
     stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...env,
       // Lets a compiled Bun host run the watchdog script as plain bun.
       BUN_BE_BUN: "1",
-      OPENCODE_PI_SERVE_ARGV: JSON.stringify([
-        command.command, ...command.args, "serve", ...(pure ? ["--pure"] : []), "--hostname", "127.0.0.1", "--port", "0",
-      ]),
+      // OpenCode v2 rejects `--pure` ("Unrecognized flag").
+      OPENCODE_PI_SERVE_ARGV: JSON.stringify(
+        dialect === "v2"
+          ? [command, ...args, "serve", "--hostname", "127.0.0.1", "--port", "0"]
+          : [command, ...args, "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0"],
+      ),
       OPENCODE_SERVER_USERNAME: "opencode",
       OPENCODE_SERVER_PASSWORD: password,
     },
@@ -160,12 +155,12 @@ export function launch(
       child.removeListener("exit", onExit);
       child.on("exit", () => forget(instance));
       const instance: OpenCodeServer = {
-        bin: command.command,
-        prefixArgs: command.args,
+        bin: command,
+        prefixArgs: args,
+        dialect,
         url,
         authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
         child,
-        pure,
       };
       // The server must not keep Pi alive; the watchdog stops it on exit.
       child.unref();
@@ -192,22 +187,21 @@ function forget(instance: OpenCodeServer): void {
 async function ensureServer(
   requested: string | LaunchCommand,
   env: NodeJS.ProcessEnv,
-  options: LaunchOptions = {},
+  dialect: CliDialect,
 ): Promise<OpenCodeServer> {
   const command = normalizeCommand(requested);
-  const pure = options.pure ?? true;
   const current = await server?.catch(() => undefined);
   if (
     current &&
     current.bin === command.command &&
     current.prefixArgs.join("\u0000") === command.args.join("\u0000") &&
-    current.pure === pure &&
+    current.dialect === dialect &&
     current.child.exitCode === null
   ) {
     return current;
   }
   if (current) stopOpenCodeServer();
-  const started = launch(command, env, spawn, options);
+  const started = launch(command, env, spawn, dialect);
   server = started;
   try {
     running = await started;
@@ -223,16 +217,16 @@ async function ensureServer(
  * server stops after {@link IDLE_SHUTDOWN_MS} without a turn.
  */
 export async function withOpenCodeServer<T>(
-  command: string | LaunchCommand,
+  bin: string | LaunchCommand,
   env: NodeJS.ProcessEnv,
   use: (server: OpenCodeServer) => Promise<T>,
-  options: LaunchOptions = {},
+  dialect: CliDialect = "v1",
 ): Promise<T> {
   activeUses += 1;
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = undefined;
   try {
-    return await use(await ensureServer(command, env, options));
+    return await use(await ensureServer(bin, env, dialect));
   } finally {
     activeUses -= 1;
     if (activeUses === 0) {
@@ -264,18 +258,40 @@ export async function serverRequest(
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<any> {
-  const response = await fetch(
-    `${server.url}${path}?directory=${encodeURIComponent(directory)}`,
-    {
-      method,
-      headers: {
-        authorization: server.authorization,
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
+  return send(server, method, path, `${path}?directory=${encodeURIComponent(directory)}`, body, signal);
+}
+
+/**
+ * Send one request to an OpenCode v2 server. v2 routes take the project
+ * directory in the body or as `location[directory]`, not `?directory=`.
+ */
+export async function v2Request(
+  server: OpenCodeServer,
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<any> {
+  return send(server, method, path.split("?")[0]!, path, body, signal);
+}
+
+async function send(
+  server: OpenCodeServer,
+  method: string,
+  path: string,
+  target: string,
+  body: unknown,
+  signal: AbortSignal | undefined,
+): Promise<any> {
+  const response = await fetch(`${server.url}${target}`, {
+    method,
+    headers: {
+      authorization: server.authorization,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
-  );
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
+  });
   const text = await response.text();
   if (!response.ok) {
     throw new Error(`OpenCode ${method} ${path} failed with ${response.status}: ${text.slice(0, 500)}`);
@@ -288,20 +304,42 @@ export async function serverRequest(
   }
 }
 
+/** The `location[directory]` query a v2 route uses to address a project. */
+export function v2LocationQuery(directory: string): string {
+  return `location%5Bdirectory%5D=${encodeURIComponent(directory)}`;
+}
+
+/**
+ * Subscribe to an OpenCode v2 server's event stream. The stream is global to
+ * the server, so callers filter by `data.sessionID`. Resolves once the server
+ * has confirmed the subscription.
+ */
+export async function subscribeV2Events(
+  server: OpenCodeServer,
+  signal: AbortSignal,
+): Promise<AsyncGenerator<ServerEvent>> {
+  return subscribe(server, "/api/event", signal);
+}
+
 /**
  * Subscribe to the directory's event stream. Resolves once the server has
  * confirmed the subscription, so no event published after that is missed.
- * OpenCode v1 serves it at `/event`, v2 at `/api/event`; both open with
- * `server.connected`.
  */
 export async function subscribeEvents(
   server: OpenCodeServer,
   directory: string,
   signal: AbortSignal,
-  path = "/event",
+): Promise<AsyncGenerator<ServerEvent>> {
+  return subscribe(server, `/event?directory=${encodeURIComponent(directory)}`, signal);
+}
+
+async function subscribe(
+  server: OpenCodeServer,
+  target: string,
+  signal: AbortSignal,
 ): Promise<AsyncGenerator<ServerEvent>> {
   const response = await fetch(
-    `${server.url}${path}?directory=${encodeURIComponent(directory)}`,
+    `${server.url}${target}`,
     { headers: { authorization: server.authorization, accept: "text/event-stream" }, signal },
   );
   if (!response.ok || !response.body) {
@@ -310,7 +348,7 @@ export async function subscribeEvents(
   const events = parseEvents(response.body);
   const first = await events.next();
   if (first.done || first.value.type !== "server.connected") {
-    throw new EventStreamClosedBeforeConnect();
+    throw new Error("OpenCode event stream closed before it connected");
   }
   return events;
 }

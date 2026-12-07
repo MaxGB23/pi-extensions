@@ -179,55 +179,81 @@ test("launch resolves a loopback banner and only then builds the authorization",
   assert.match(server.authorization, /^Basic /);
 });
 
-function capturingSpawn(child: ChildProcess, argv: string[][]): typeof spawn {
-  return ((
-    _command: string,
-    _args: readonly string[],
-    options: { env: NodeJS.ProcessEnv },
-  ) => {
-    argv.push(JSON.parse(String(options.env.OPENCODE_PI_SERVE_ARGV)));
-    return child;
-  }) as unknown as typeof spawn;
-}
-
-async function launchArgv(options: { pure?: boolean } = {}): Promise<{
-  argv: string[];
-  pure: boolean;
-}> {
+test("launch keeps --pure in the OpenCode v1 serve command", async () => {
   const child = fakeChild();
-  const seen: string[][] = [];
-  const started = launch("opencode", {}, capturingSpawn(child, seen), options);
+  let env: NodeJS.ProcessEnv | undefined;
+  const started = launch("opencode", {}, fakeSpawn(child, (options) => {
+    env = options.env;
+  }));
   child.stdout.emit("data", Buffer.from("listening on http://127.0.0.1:4096\n"));
   const server = await started;
-  return { argv: seen[0]!, pure: server.pure };
-}
-
-test("launch starts the v1 server with --pure", async () => {
-  const { argv, pure } = await launchArgv();
-  assert.equal(pure, true);
-  assert.deepEqual(argv, [
-    "opencode",
-    "serve",
-    "--pure",
-    "--hostname",
-    "127.0.0.1",
-    "--port",
-    "0",
+  assert.deepEqual(JSON.parse(env?.OPENCODE_PI_SERVE_ARGV ?? "[]"), [
+    "opencode", "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0",
   ]);
+  assert.equal(server.dialect, "v1");
 });
 
-test("launch starts the v2 server without --pure", async () => {
-  const { argv, pure } = await launchArgv({ pure: false });
-  assert.equal(pure, false);
-  assert.ok(!argv.includes("--pure"), "--pure does not exist on v2");
-  assert.deepEqual(argv, [
-    "opencode",
-    "serve",
-    "--hostname",
-    "127.0.0.1",
-    "--port",
-    "0",
+test("launch starts OpenCode v2 without --pure and with the same password handling", async () => {
+  const child = fakeChild();
+  let env: NodeJS.ProcessEnv | undefined;
+  const started = launch("opencode", {}, fakeSpawn(child, (options) => {
+    env = options.env;
+  }), "v2");
+  // The banner OpenCode 2.4.3 prints.
+  child.stdout.emit("data", Buffer.from("server listening on http://127.0.0.1:51396\n"));
+  const server = await started;
+  assert.deepEqual(JSON.parse(env?.OPENCODE_PI_SERVE_ARGV ?? "[]"), [
+    "opencode", "serve", "--hostname", "127.0.0.1", "--port", "0",
   ]);
+  assert.equal(env?.OPENCODE_SERVER_USERNAME, "opencode");
+  const password = env?.OPENCODE_SERVER_PASSWORD ?? "";
+  assert.equal(password.length, 48);
+  assert.equal(server.dialect, "v2");
+  assert.equal(server.url, "http://127.0.0.1:51396");
+  assert.equal(server.authorization, `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`);
+});
+
+test("launch passes a shim's prefix arguments to the v1 serve command", async () => {
+  const child = fakeChild();
+  let env: NodeJS.ProcessEnv | undefined;
+  const started = launch(
+    { command: "node", args: ["C:\\npm\\@opencode\\cli\\cli.js"] },
+    {},
+    fakeSpawn(child, (options) => {
+      env = options.env;
+    }),
+  );
+  child.stdout.emit("data", Buffer.from("listening on http://127.0.0.1:4096\n"));
+  const server = await started;
+  assert.deepEqual(JSON.parse(env?.OPENCODE_PI_SERVE_ARGV ?? "[]"), [
+    "node", "C:\\npm\\@opencode\\cli\\cli.js",
+    "serve", "--pure", "--hostname", "127.0.0.1", "--port", "0",
+  ]);
+  assert.equal(server.bin, "node");
+  assert.deepEqual(server.prefixArgs, ["C:\\npm\\@opencode\\cli\\cli.js"]);
+  assert.equal(server.dialect, "v1");
+});
+
+test("launch passes a shim's prefix arguments to the v2 serve command without --pure", async () => {
+  const child = fakeChild();
+  let env: NodeJS.ProcessEnv | undefined;
+  const started = launch(
+    { command: "node", args: ["C:\\npm\\@opencode\\cli\\cli.js"] },
+    {},
+    fakeSpawn(child, (options) => {
+      env = options.env;
+    }),
+    "v2",
+  );
+  // The banner OpenCode 2.4.3 prints.
+  child.stdout.emit("data", Buffer.from("server listening on http://127.0.0.1:51396\n"));
+  const server = await started;
+  assert.deepEqual(JSON.parse(env?.OPENCODE_PI_SERVE_ARGV ?? "[]"), [
+    "node", "C:\\npm\\@opencode\\cli\\cli.js",
+    "serve", "--hostname", "127.0.0.1", "--port", "0",
+  ]);
+  assert.deepEqual(server.prefixArgs, ["C:\\npm\\@opencode\\cli\\cli.js"]);
+  assert.equal(server.dialect, "v2");
 });
 
 test("redactSecret removes the password in every form it can appear", () => {

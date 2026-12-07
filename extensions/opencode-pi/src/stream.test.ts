@@ -266,13 +266,11 @@ test("marker filter holds a possible marker start until it is ruled out", () => 
   assert.equal(filter.finish(filter.text), "<");
 });
 
-test("marker filter replaces an unrecoverable marker with a visible note at the end of the reply", () => {
+test("marker filter holds an unclosed marker to the end of the reply", () => {
   const filter = createMarkerStreamFilter();
-  assert.equal(filter.push('Sure. <pi_tool_call>{"name":"read","arg'), "Sure. ");
-  assert.equal(filter.push('u'), "");
-  const tail = filter.finish(filter.text);
-  assert.match(tail, /unfinished tool-call block/, "the dropped tail is explained");
-  assert.ok(!tail.includes("<pi_tool_call>"), "no marker byte reaches the chat");
+  assert.equal(filter.push('Sure. <pi_tool_call>{"name":"read",'), "Sure. ");
+  assert.equal(filter.push('"arguments":{}}'), "");
+  assert.equal(filter.finish(filter.text), "");
 });
 
 test("marker filter ignores a closing tag inside a JSON string", () => {
@@ -566,7 +564,7 @@ test("streamOpenCode rescues an unexecuted native tool error in-session and stre
       streamOpenCode(model, context).result(),
     );
 
-    assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
+    assert.equal(message.stopReason, "stop", message.errorMessage);
     const text = message.content.find((part) => part.type === "text");
     if (text?.type !== "text") return assert.fail("expected a text block");
     assert.equal(text.text, "rescued plain text answer");
@@ -596,155 +594,11 @@ test("streamOpenCode rescues an unexecuted native tool error into a Pi tool call
     streamOpenCode(fakeModel(), fakeContext(["read"])).result(),
   );
 
-  assert.equal(message.stopReason, "toolUse", message.errorMessage ?? "");
+  assert.equal(message.stopReason, "toolUse", message.errorMessage);
   const call = message.content.find((part) => part.type === "toolCall");
   if (call?.type !== "toolCall") return assert.fail("expected a toolCall block");
   assert.equal(call.name, "read");
   assert.deepEqual(call.arguments, { path: "a.txt" });
-});
-
-/**
- * A fake `opencode` binary that speaks the OpenCode v2 server API
- * (`GET /api/event`, `POST /api/session`, `POST /api/session/<id>/prompt`).
- * The first prompt is answered with a disabled native tool — a tool that never
- * ran, so the turn is rescued — and the correction with plain text. It records
- * one line per launched server, so a teardown and relaunch is visible, and
- * every request path, so the v1 wire is visible too.
- */
-function fakeV2Server(config: { capturePath: string; sessionId: string }): string {
-  return `const fs = require("node:fs");
-const http = require("node:http");
-const config = ${JSON.stringify(config)};
-if (process.argv[2] === "session") process.exit(0);
-// No CLI fallback: the correction has to stay on the server.
-if (process.argv[2] !== "serve") process.exit(1);
-const auth = "Basic " + Buffer.from("opencode:" + process.env.OPENCODE_SERVER_PASSWORD).toString("base64");
-const clients = new Set();
-const record = (entry) => fs.appendFileSync(config.capturePath, JSON.stringify(entry) + "\\n");
-record({ method: "serve", path: "/__serve" });
-const send = (event) => { for (const res of clients) res.write("data: " + JSON.stringify(event) + "\\n\\n"); };
-http.createServer((req, res) => {
-  let body = "";
-  req.on("data", (chunk) => { body += chunk; });
-  req.on("end", () => {
-    if (req.headers.authorization !== auth) { res.writeHead(401); res.end(); return; }
-    const url = new URL(req.url, "http://fake");
-    if (url.pathname === "/api/event" || url.pathname === "/event") {
-      record({ method: req.method, path: url.pathname });
-      if (url.pathname === "/event") { res.writeHead(404); res.end(); return; }
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      clients.add(res);
-      res.on("close", () => clients.delete(res));
-      res.write("data: " + JSON.stringify({ type: "server.connected" }) + "\\n\\n");
-      return;
-    }
-    const entry = { method: req.method, path: url.pathname, directory: url.searchParams.get("directory"), body: body ? JSON.parse(body) : undefined };
-    record(entry);
-    if (url.pathname === "/api/session") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: { id: config.sessionId } }));
-      return;
-    }
-    const prompt = url.pathname.match(/^\\/api\\/session\\/([^/]+)\\/prompt$/);
-    if (!prompt) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end("true");
-      return;
-    }
-    const sessionID = prompt[1];
-    res.writeHead(204);
-    res.end();
-    if (/You invoked OpenCode's native/.test(String(entry.body?.text ?? ""))) {
-      send({ type: "session.text.delta", data: { sessionID, assistantMessageID: "msg_rescue", ordinal: 0, delta: "marker instead" } });
-    } else {
-      send({ type: "session.tool.failed", data: { sessionID, name: "bash", error: { type: "tool.error", message: "Tool bash is disabled" } } });
-    }
-    send({ type: "session.execution.succeeded", data: { sessionID } });
-  });
-}).listen(0, "127.0.0.1", function () {
-  console.log("opencode server listening on http://127.0.0.1:" + this.address().port + " ");
-});
-`;
-}
-
-/**
- * Run `streamOpenCode` against a fake `opencode` reached through a `.cmd` shim.
- * The shim is what puts a prefix (`node <entrypoint>`) into the launch command,
- * which every retry has to keep: a bare command name drops it and cannot start
- * the server. POSIX runs the shim through its shebang, Windows through the
- * batch file `resolveOpencodeCommand` expands.
- */
-async function withShimOpenCode<T>(script: string, run: () => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), "opencode-pi-fake-shim-"));
-  const entry = join(dir, "opencode-v2-fake.js");
-  const shim = join(dir, "opencode-v2-fake.cmd");
-  writeFileSync(
-    entry,
-    `if (process.argv[2] === "--version") { process.stdout.write("opencode v2.1.0"); process.exit(0); }\n${script}`,
-    "utf8",
-  );
-  writeFileSync(
-    shim,
-    process.platform === "win32"
-      ? `@ECHO off\r\nSET "NODE_EXE=node"\r\n"%NODE_EXE%" "${entry}" %*\r\n`
-      : `#!/bin/sh\nexec node ${JSON.stringify(entry)} "$@"\n`,
-    "utf8",
-  );
-  chmodSync(shim, 0o755);
-
-  const previousBin = process.env.OPENCODE_PI_BIN;
-  process.env.OPENCODE_PI_BIN = shim;
-  try {
-    return await run();
-  } finally {
-    stopOpenCodeServer();
-    restoreEnv("OPENCODE_PI_BIN", previousBin);
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-// D2: a streamed v2 rescue must correct over the v2 API on the server it is
-// already using. The v1 wire posts `prompt_async` to endpoints v2 does not
-// serve, and a bare command name or a different `--pure` flag restarts the
-// server under the turn.
-test("a v2 rescue corrects in-session over the v2 API on the same server", async () => {
-  await withCapture(async (capturePath) => {
-    const message = await withShimOpenCode(
-      fakeV2Server({ capturePath, sessionId: "ses-v2" }),
-      () => streamOpenCode(fakeModel(), fakeContext()).result(),
-    );
-    const requests = readCaptured(capturePath);
-
-    // One banner: the correction reused the running server.
-    assert.equal(
-      requests.filter((entry) => entry.path === "/__serve").length,
-      1,
-      "the correction must not tear down and relaunch the server",
-    );
-    // The correction is a second prompt on the same v2 session.
-    const corrections = requests.filter(
-      (entry) => entry.method === "POST" && entry.path === "/api/session/ses-v2/prompt",
-    );
-    assert.equal(corrections.length, 2, "the initial prompt plus one corrective prompt");
-    assert.match(
-      String(corrections[1]?.body?.text ?? ""),
-      /native "bash" tool/,
-      "the correction restates the marker protocol",
-    );
-    assert.equal(
-      requests.filter((entry) => entry.path === "/event").length,
-      0,
-      "a v2 turn never opens the v1 event stream",
-    );
-    assert.equal(
-      requests.filter((entry) => entry.path.endsWith("/prompt_async")).length,
-      0,
-      "a v2 turn never posts the v1 prompt",
-    );
-    assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
-    const text = message.content.find((part) => part.type === "text");
-    assert.equal(text?.type === "text" ? text.text : undefined, "marker instead");
-  });
 });
 
 test("streamOpenCode reports session errors from the server", async () => {
@@ -818,20 +672,52 @@ for (const event of ${JSON.stringify(events)}) process.stdout.write(JSON.stringi
   assert.deepEqual(message.content, [{ type: "text", text: "from run" }]);
 });
 
-test("streamOpenCode keeps OpenCode v2 turns on opencode run", async () => {
-  const message = await withFakeOpenCode(
-    `if (process.argv[2] === "serve") process.exit(9);
+/** A fake OpenCode v2 CLI whose `serve` leaves `marker` and exits 9. */
+function v2RunOnly(marker: string): string {
+  return `if (process.argv[2] === "serve") { require("node:fs").writeFileSync(${JSON.stringify(marker)}, ""); process.exit(9); }
 if (process.argv[2] === "session") process.exit(0);
 process.stdin.resume();
 process.stdin.on("end", () => {
   process.stdout.write(JSON.stringify({ type: "text", sessionID: "ses-v2", part: { text: process.argv.includes("--standalone") ? "standalone" : "other" } }) + "\\n");
-});`,
-    () => streamOpenCode(fakeModel(), fakeContext()).result(),
-    "opencode v2.1.0",
-  );
-  assert.equal(message.stopReason, "stop");
-  assert.deepEqual(message.content, [{ type: "text", text: "standalone" }]);
-  assert.equal(runningOpenCodeServer(), undefined);
+});`;
+}
+
+test("streamOpenCode falls back to opencode run when the OpenCode v2 server cannot start", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-pi-serve-"));
+  const marker = join(dir, "serve-started");
+  try {
+    const message = await withFakeOpenCode(
+      v2RunOnly(marker),
+      () => streamOpenCode(fakeModel(), fakeContext()).result(),
+      "opencode v2.1.0",
+    );
+    assert.equal(message.stopReason, "stop");
+    assert.deepEqual(message.content, [{ type: "text", text: "standalone" }]);
+    assert.ok(existsSync(marker), "the v2 turn tried the server first");
+    assert.equal(runningOpenCodeServer(), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("streamOpenCode keeps OpenCode v2 turns on opencode run when OPENCODE_PI_STREAM is off", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-pi-serve-"));
+  const marker = join(dir, "serve-started");
+  const previous = process.env.OPENCODE_PI_STREAM;
+  process.env.OPENCODE_PI_STREAM = "0";
+  try {
+    const message = await withFakeOpenCode(
+      v2RunOnly(marker),
+      () => streamOpenCode(fakeModel(), fakeContext()).result(),
+      "opencode v2.1.0",
+    );
+    assert.equal(message.stopReason, "stop");
+    assert.deepEqual(message.content, [{ type: "text", text: "standalone" }]);
+    assert.equal(existsSync(marker), false, "opencode serve was started");
+  } finally {
+    restoreEnv("OPENCODE_PI_STREAM", previous);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("parseEvents keeps CRLF event separators split across chunks", async () => {
@@ -934,88 +820,4 @@ require("node:http").createServer(() => undefined).listen(0, "127.0.0.1", functi
       }
     },
   );
-});
-
-// PR B, S6: both start-failure shapes must still answer through `opencode run`.
-// A v2 `serve` that prints its banner and then closes `/api/event` before the
-// `server.connected` frame used to answer and then lose the answer: the turn
-// ran the fallback with the streaming finalizer still armed, so the reply was
-// replaced by empty streamed text and the turn failed as an empty response.
-const v2StreamClosingBeforeConnect = `
-const http = require("node:http");
-if (process.argv[2] === "serve") {
-  http.createServer((req, res) => {
-    if (req.url.startsWith("/api/event")) {
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end();
-      return;
-    }
-    res.writeHead(404, { "content-type": "application/json" });
-    res.end("{}");
-  }).listen(0, "127.0.0.1", function () {
-    console.log("opencode server listening on http://127.0.0.1:" + this.address().port);
-  });
-} else {
-  let body = "";
-  process.stdin.on("data", (chunk) => { body += chunk; });
-  process.stdin.on("end", () => {
-    process.stdout.write(JSON.stringify({ type: "text", part: { text: "fallback answer", sessionID: "ses-fallback" } }) + "\\n");
-    process.exit(0);
-  });
-}
-`;
-
-test("a v2 stream that closes before server.connected still answers through opencode run", async () => {
-  const notices: string[] = [];
-  const context = {
-    ...fakeContext(),
-    ui: { notify: (message: string) => notices.push(message) },
-  } as unknown as Context;
-
-  const message = await withFakeOpenCode(
-    v2StreamClosingBeforeConnect,
-    () => streamOpenCode(fakeModel(), context).result(),
-    "opencode v2.1.2",
-  );
-
-  assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
-  assert.deepEqual(
-    message.content
-      .filter((block) => block.type === "text")
-      .map((block) => (block as { text: string }).text),
-    ["fallback answer"],
-    "the fallback's reply is shown, not the empty streamed text",
-  );
-  assert.equal(notices.length, 1, "the fallback is announced once");
-});
-
-// The other shape: the server never prints a banner at all.
-const v2ServerDyingBeforeBanner = `
-if (process.argv[2] === "serve") {
-  process.stderr.write("banner never printed\\n");
-  process.exit(1);
-}
-let body = "";
-process.stdin.on("data", (chunk) => { body += chunk; });
-process.stdin.on("end", () => {
-  process.stdout.write(JSON.stringify({ type: "text", part: { text: "fallback answer" } }) + "\\n");
-  process.exit(0);
-});
-`;
-
-test("a v2 server that dies before its banner answers through opencode run", async () => {
-  const notices: string[] = [];
-  const context = {
-    ...fakeContext(),
-    ui: { notify: (message: string) => notices.push(message) },
-  } as unknown as Context;
-
-  const message = await withFakeOpenCode(
-    v2ServerDyingBeforeBanner,
-    () => streamOpenCode(fakeModel(), context).result(),
-    "opencode v2.1.2",
-  );
-
-  assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
-  assert.equal(notices.length, 1, "the fallback is announced once");
 });

@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -26,8 +27,11 @@ import {
   runningOpenCodeServer,
   serverRequest,
   subscribeEvents,
+  subscribeV2Events,
+  v2LocationQuery,
+  v2Request,
   withOpenCodeServer,
-  EventStreamClosedBeforeConnect,
+  type CliDialect,
   type OpenCodeServer,
   type ServerEvent,
 } from "./server.js";
@@ -212,7 +216,6 @@ async function showOpenCodePanel(ctx: any): Promise<void> {
   }
 }
 
-type CliDialect = "v1" | "v2";
 let detectedCli: { bin: string; dialect: CliDialect } | undefined;
 
 async function cliDialect(forceVersion = false): Promise<CliDialect> {
@@ -262,6 +265,8 @@ async function writeModelCache(models: OpenCodeModelInfo[]): Promise<void> {
   await writeFile(path, JSON.stringify({ bin: opencodeBin(), models }), "utf8");
 }
 
+export type OpenCodeCommand = { command: string; args: string[] };
+
 /**
  * Resolve how to launch the OpenCode CLI the way a shell would.
  *
@@ -278,8 +283,6 @@ async function writeModelCache(models: OpenCodeModelInfo[]): Promise<void> {
  * putting these arguments through a shell would add quoting and injection
  * surface for values such as the server password.
  */
-export type OpenCodeCommand = { command: string; args: string[] };
-
 export function resolveOpencodeCommand(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -390,7 +393,7 @@ function opencodeBin(): string {
   return opencodeCommand().command;
 }
 
-/** OpenCode v1 turns stream through `opencode serve` unless OPENCODE_PI_STREAM is off. */
+/** OpenCode turns stream through `opencode serve` unless OPENCODE_PI_STREAM is off. */
 function streamingEnabled(): boolean {
   return !/^(0|off|false|no)$/i.test(process.env.OPENCODE_PI_STREAM?.trim() ?? "");
 }
@@ -953,6 +956,22 @@ function setEstimatedUsage(
   calculateCost(model, output.usage);
 }
 
+/** Record a finished step's token counts on the output and price them. */
+function setStepUsage(model: Model<Api>, output: AssistantMessage, tokens: any) {
+  output.usage.input = Number(tokens.input ?? 0);
+  output.usage.output = Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0);
+  output.usage.cacheRead = Number(tokens.cache?.read ?? 0);
+  output.usage.cacheWrite = Number(tokens.cache?.write ?? 0);
+  output.usage.totalTokens = Number(
+    tokens.total ??
+      output.usage.input +
+        output.usage.output +
+        output.usage.cacheRead +
+        output.usage.cacheWrite,
+  );
+  calculateCost(model, output.usage);
+}
+
 /**
  * A content block of a Pi message, described loosely so Pi 0.x messages,
  * Pi 1.x messages, and malformed provider payloads all fit the same shape.
@@ -1208,7 +1227,7 @@ function serializeTools(tools?: Tool[]): string {
   );
 }
 
-export function buildPrompt(context: Context): string {
+function buildPrompt(context: Context): string {
   const sections: string[] = [];
   sections.push(`# Pi/OpenCode bridge instructions
 
@@ -1221,7 +1240,7 @@ If you need Pi to run a tool, your entire response must contain only one or more
 
 Rules for Pi tool calls:
 - Use only exact tool names listed in the "Available Pi tools" section.
-- Your own tool list contains only the read tool. It belongs to OpenCode, not to Pi, and calling it does nothing useful here. Every other name in the "Available Pi tools" section exists only in Pi: request it with a tool-call block, never call it directly. A native call to one of those names just costs an extra model request before you do it the right way.
+- A "read" tool may appear in your own tool list. It belongs to OpenCode, not to Pi, and it is disabled in this session. Never call it; ask Pi for the file instead.
 - The JSON inside every marker must be valid JSON with a string "name" and an object "arguments".
 - Escape every quote inside a JSON string value as \\\", especially quotes inside shell commands.
 - Markers are bridge control syntax. Never quote them, explain them, put them in prose, or wrap them in Markdown fences.
@@ -1257,18 +1276,6 @@ ${conversation.map(serializeMessage).join("\n\n---\n\n")}`);
 }
 
 const MARKER_OPEN = "<pi_tool_call>";
-
-/**
- * Visible diagnostics for text the bridge had to drop.
- *
- * Dropping a marker payload is necessary — raw marker bytes must never reach
- * the chat — but dropping it *silently* turns a malformed reply into a reply
- * that appears to stop mid-sentence. Every drop explains itself.
- */
-const UNCLOSED_MARKER_NOTE =
-  "[opencode-pi] the reply stopped inside an unfinished tool-call block, so the text after it was not shown.";
-const DROPPED_MARKER_NOTE =
-  "[opencode-pi] a tool-call block could not be parsed and was removed from this reply.";
 
 // Detects marker syntax anywhere in the response, not just at the start, so
 // prose-then-marker and marker-then-prose responses are treated the same
@@ -1464,9 +1471,9 @@ export type MarkerStreamFilter = {
 /**
  * Text is released as soon as it cannot start a `<pi_tool_call>` marker. A
  * marker is held until its closing tag arrives and is then skipped, and an
- * unclosed marker holds everything after it until the reply ends, where it is
- * replaced by a visible note instead of vanishing. A reply that opens with a
- * quote may be a JSON-quoted marker response, so it is held whole.
+ * unclosed marker holds everything after it until the reply ends, so raw
+ * markers never stream into Pi. A reply that opens with a quote may be a
+ * JSON-quoted marker response, so it is held whole.
  */
 export function createMarkerStreamFilter(): MarkerStreamFilter {
   let text = "";
@@ -1512,16 +1519,7 @@ export function createMarkerStreamFilter(): MarkerStreamFilter {
     finish(displayText: string): string {
       if (quoted) return displayText;
       const rest = text.slice(released);
-      if (!rest.startsWith(MARKER_OPEN)) return rest;
-      // `parseToolCallResponse` recovers a complete payload whose closing tag
-      // never arrived, and the turn then uses that call. Reporting the same
-      // bytes as dropped text would be a false alarm on a reply that lost
-      // nothing.
-      const recovered = recoverUnclosedMarkerBody(rest, MARKER_OPEN.length);
-      if (recovered !== undefined && parseToolCallJson(recovered).length > 0) {
-        return "";
-      }
-      return UNCLOSED_MARKER_NOTE;
+      return rest.startsWith(MARKER_OPEN) ? "" : rest;
     },
   };
 }
@@ -1538,7 +1536,6 @@ export function parseToolCallResponse(
 
   const parsed: ParsedToolCall[] = [];
   const strippedSpans: MarkerSpan[] = [...extraction.invalidSpans];
-  let droppedPayload = false;
   let payloadRejection:
     | { reason: "invalid_payload" }
     | undefined;
@@ -1558,7 +1555,6 @@ export function parseToolCallResponse(
       // Skip the invalid body but keep any valid sibling calls; if no
       // call survives, surface the original corrective diagnostic.
       payloadRejection ??= { reason: "invalid_payload" };
-      droppedPayload = true;
       strippedSpans.push({ start: marker.start, end: marker.end });
       continue;
     }
@@ -1582,13 +1578,10 @@ export function parseToolCallResponse(
   }
 
   if (strippedSpans.length === 0) return { ok: true, calls: parsed };
-  const cleaned = stripMarkerSpans(normalizedText, strippedSpans);
   return {
     ok: true,
     calls: parsed,
-    cleanedText: droppedPayload
-      ? [cleaned.trim(), DROPPED_MARKER_NOTE].filter(Boolean).join("\n\n")
-      : cleaned,
+    cleanedText: stripMarkerSpans(normalizedText, strippedSpans),
   };
 }
 
@@ -1820,6 +1813,10 @@ export type PiSessionState = {
   systemPrompt?: string;
   /** Serialized transcript prefix already sent to the recorded session. */
   sentParts?: string[];
+  /** Whether the recorded session's last turn ran on the server or the CLI. */
+  transport?: "server" | "cli";
+  /** OpenCode v2 model variant the recorded session's last turn used. */
+  variant?: string;
 };
 
 const piSessions = new Map<string, PiSessionState>();
@@ -1893,6 +1890,8 @@ function dropOpencodeSession(state: PiSessionState): void {
   state.toolsKey = undefined;
   state.systemPrompt = undefined;
   state.sentParts = undefined;
+  state.transport = undefined;
+  state.variant = undefined;
 }
 
 function serializedTranscriptParts(messages: Message[]): string[] {
@@ -1937,9 +1936,8 @@ function buildContinuationPrompt(deltaParts: string[]): string {
     "tool-call blocks separated by whitespace:",
     '<pi_tool_call>{"name":"tool_name","arguments":{}}</pi_tool_call>',
     "Use only exact tool names from the earlier tool list. Never quote markers, explain",
-    "them, or wrap them in Markdown fences. Your own tool list contains only `read`;",
-    "every other name in \"Available Pi tools\" exists only in Pi, so request it with a",
-    "marker instead of calling it.",
+    "them, or wrap them in Markdown fences. A \"read\" tool in your own tool list belongs",
+    "to OpenCode, not to Pi, and is disabled in this session - never call it.",
     "If you can answer without a tool, answer normally.",
     "",
     "# New transcript since your last response",
@@ -1952,53 +1950,6 @@ function buildContinuationPrompt(deltaParts: string[]): string {
 
 const AGENT_BODY = `You are the OpenCode side of a Pi Coding Agent bridge. OpenCode tools are disabled. Reply in plain text, or emit <pi_tool_call>{"name":"...","arguments":{...}}</pi_tool_call> exactly when the prompt asks you to request a Pi tool.
 `;
-
-/**
- * Answer sent for a v2 permission ask. A bare reject yields
- * `error.type: "aborted"` and kills the execution, so the rejection carries the
- * bridge instruction: with a message, v2 records `permission.rejected` and
- * starts a new step by itself (measured on v2.1.2, D4).
- */
-const V2_PERMISSION_REJECTION_MESSAGE =
-  'OpenCode native tools are disabled in this bridge. Do not ask for permission or call a native tool. Reply with plain text, or with <pi_tool_call>{"name":"...","arguments":{}}</pi_tool_call> when a Pi tool is needed.';
-
-/** Consecutive permission asks answered before the turn is interrupted. */
-const V2_PERMISSION_ASK_LIMIT = 3;
-
-/**
- * Corrective prompts sent inside the same OpenCode session before the turn is
- * interrupted for a native tool the bridge disabled.
- *
- * The three rejected asks are soft nudges: v2 records the rejection and starts
- * a new step by itself, so a model that listens recovers without help. This
- * budget is the hard nudge for a model that ignores all three, and it exists so
- * that a format slip never costs the whole turn while it lasts.
- *
- * `OPENCODE_PI_TOOL_RESCUES=0` restores the interrupt-at-the-cap behaviour.
- * Same name and default as the CLI corrective retry, so the two paths cannot
- * drift apart.
- */
-function nativeToolRescues(): number {
-  const env = process.env.OPENCODE_PI_TOOL_RESCUES?.trim();
-  // An empty or blank value keeps the default: only a real 0 disables the
-  // budget, which is what the upstream contract promises.
-  if (!env) return 2;
-  const raw = Number(env);
-  return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
-}
-
-/** Correction sent inside the same session after a native tool slipped through. */
-function buildNativeToolCorrection(tool: string): string {
-  return [
-    `You invoked OpenCode's native "${tool}" tool. OpenCode tools are disabled`,
-    `in this session and nothing from that call reaches Pi.`,
-    `If you need Pi to run a tool, your entire response must contain only one`,
-    `or more tool-call blocks separated by whitespace:`,
-    `<pi_tool_call>{"name":"tool_name","arguments":{}}</pi_tool_call>`,
-    `Use only exact tool names from the earlier tool list. If you can answer`,
-    `without a tool, answer normally.`,
-  ].join("\n");
-}
 
 /**
  * Agent definition for OpenCode v1, which uses the legacy `permission` map
@@ -2079,34 +2030,6 @@ function isRefusedTool(toolState: { status?: string; error?: unknown } | undefin
   return OPENCODE_PERMISSION_REJECTION.test(String(text ?? ""));
 }
 
-/**
- * Whether a v2 tool failure is OpenCode refusing the tool before it ran. v2
- * carries the reason in `error.type` (`permission.rejected` when the ask was
- * answered with a message, `aborted` when it was not), and the v1 anchors still
- * appear in `error.message`.
- */
-function isV2RefusedTool(
-  error: { type?: unknown; message?: unknown } | undefined,
-): boolean {
-  const type = typeof error?.type === "string" ? error.type : "";
-  if (/^(permission\.rejected|aborted)$/i.test(type)) return true;
-  return OPENCODE_PERMISSION_REJECTION.test(String(error?.message ?? ""));
-}
-
-/**
- * Whether a v2 tool failure shows the tool actually ran on the host. v2 puts
- * the reason in `error.message`, and the OS-level anchors are the same ones the
- * v1 path uses: a "disabled" or "denied" refusal is not execution.
- */
-function isV2ExecutedTool(
-  error: { message?: unknown; data?: { message?: unknown } } | undefined,
-): boolean {
-  // v2 carries the reason either flat or nested under `data`, the same two
-  // shapes `session.error` already reads.
-  const text = error?.message ?? error?.data?.message;
-  return OPENCODE_EXECUTED_TOOL_ERROR.test(String(text ?? ""));
-}
-
 const OPENCODE_EXECUTED_TOOL_ERROR =
   /\bE(?:ACCES|PERM|NOENT|EXIST|ISDIR|NOTDIR|ROFS|TIMEDOUT|CONNREFUSED)\b/i;
 
@@ -2142,13 +2065,12 @@ async function createTempAgentDir(dialect: CliDialect): Promise<string> {
 async function removeSessionDir(dir: string): Promise<void> {
   const server = runningOpenCodeServer();
   if (server) {
-    await serverRequest(
-      server,
-      "POST",
-      "/instance/dispose",
-      dir,
-      undefined,
-      AbortSignal.timeout(SESSION_DELETE_TIMEOUT_MS),
+    const signal = AbortSignal.timeout(SESSION_DELETE_TIMEOUT_MS);
+    // OpenCode v2 has no /instance/dispose; evicting the location unloads
+    // the directory's cached services instead.
+    await (server.dialect === "v2"
+      ? v2Request(server, "DELETE", `/api/debug/location?${v2LocationQuery(dir)}`, undefined, signal)
+      : serverRequest(server, "POST", "/instance/dispose", dir, undefined, signal)
     ).catch(() => undefined);
   }
   await rm(dir, { recursive: true, force: true }).catch(() => undefined);
@@ -2258,20 +2180,7 @@ export async function runOpenCodeTurn(params: {
         state.finishReason = "length";
       }
       if (!event.part?.tokens) return;
-      const tokens = event.part.tokens;
-      output.usage.input = Number(tokens.input ?? 0);
-      output.usage.output =
-        Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0);
-      output.usage.cacheRead = Number(tokens.cache?.read ?? 0);
-      output.usage.cacheWrite = Number(tokens.cache?.write ?? 0);
-      output.usage.totalTokens = Number(
-        tokens.total ??
-          output.usage.input +
-            output.usage.output +
-            output.usage.cacheRead +
-            output.usage.cacheWrite,
-      );
-      calculateCost(model, output.usage);
+      setStepUsage(model, output, event.part.tokens);
       return;
     }
 
@@ -2334,147 +2243,6 @@ export type OpenCodeStreamSink = {
   text(partId: string, delta: string): void;
   thinking(partId: string, delta: string): void;
 };
-
-export type V2ServerEvent = { type: string; data?: Record<string, unknown> };
-
-/**
- * Translate OpenCode v2 server events into the same sink the v1 turn uses, so
- * both dialects share one marker filter and one content-block builder.
- *
- * v2 names its parts by `assistantMessageID` plus `ordinal` instead of a part
- * id, and it closes a turn on `session.execution.*` rather than on
- * `session.idle`. A closing `session.text.ended` repeats the full text, so only
- * the part that no delta delivered yet is appended.
- */
-export function createV2EventMapper(params: {
-  state: OpenCodeTurnState;
-  sink: OpenCodeStreamSink;
-  /** Agent the session must run with; a mismatch fails the turn. */
-  agent?: string;
-  model?: Model<Api>;
-  output?: AssistantMessage;
-}): { handle(event: V2ServerEvent): boolean } {
-  const { state, sink } = params;
-  const delivered = new Map<string, string>();
-  const partId = (data: Record<string, unknown>): string =>
-    `${String(data.assistantMessageID ?? "message")}:${String(data.ordinal ?? 0)}`;
-  const append = (kind: "text" | "thinking", id: string, delta: string): void => {
-    if (!delta) return;
-    delivered.set(id, (delivered.get(id) ?? "") + delta);
-    if (kind === "text") {
-      state.text += delta;
-      sink.text(id, delta);
-    } else {
-      state.thinking += delta;
-      sink.thinking(id, delta);
-    }
-  };
-
-  return {
-    handle(event: V2ServerEvent): boolean {
-      const data = event.data ?? {};
-      if (
-        state.sessionId &&
-        typeof data.sessionID === "string" &&
-        data.sessionID !== state.sessionId
-      ) {
-        return false;
-      }
-      if (event.type === "session.text.delta" || event.type === "session.reasoning.delta") {
-        const kind = event.type === "session.text.delta" ? "text" : "thinking";
-        if (typeof data.delta === "string") append(kind, partId(data), data.delta);
-        return false;
-      }
-      if (event.type === "session.text.ended" || event.type === "session.reasoning.ended") {
-        const kind = event.type === "session.text.ended" ? "text" : "thinking";
-        const id = partId(data);
-        const full =
-          typeof data.text === "string"
-            ? data.text
-            : typeof data.reasoning === "string"
-              ? data.reasoning
-              : "";
-        const seen = delivered.get(id) ?? "";
-        // Providers that stream a single delta already delivered everything.
-        if (full.startsWith(seen)) append(kind, id, full.slice(seen.length));
-        return false;
-      }
-      if (event.type === "session.step.started") {
-        // Omitting `agent` when the session is created silently runs the
-        // user's default agent, so a mismatch fails the turn instead of
-        // quietly running without the bridge's instructions.
-        const actual = typeof data.agent === "string" ? data.agent : undefined;
-        if (params.agent && actual && actual !== params.agent) {
-          state.error = `OpenCode ran the turn with agent ${JSON.stringify(actual)} instead of ${JSON.stringify(params.agent)}`;
-          state.stderr = (state.stderr + `\n${state.error}`).slice(-STDERR_LIMIT);
-          return true;
-        }
-        return false;
-      }
-      if (event.type === "session.step.ended") {
-        const finish = String(data.finish ?? data.rawFinish ?? "");
-        if (/length|max.?tokens/i.test(finish)) state.finishReason = "length";
-        const tokens = data.tokens as
-          | {
-              input?: number;
-              output?: number;
-              reasoning?: number;
-              total?: number;
-              cache?: { read?: number; write?: number };
-            }
-          | undefined;
-        if (tokens && params.model && params.output) {
-          const usage = params.output.usage;
-          usage.input = Number(tokens.input ?? 0);
-          usage.output = Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0);
-          usage.cacheRead = Number(tokens.cache?.read ?? 0);
-          usage.cacheWrite = Number(tokens.cache?.write ?? 0);
-          usage.totalTokens = Number(
-            tokens.total ??
-              usage.input + usage.output + usage.cacheRead + usage.cacheWrite,
-          );
-          calculateCost(params.model, usage);
-        }
-        return false;
-      }
-      if (event.type === "session.tool.success" || event.type === "session.tool.failed") {
-        // `session.tool.called` fires before the permission decision, so it
-        // proves nothing. A refused tool changed nothing; one that ran fails
-        // the turn, and only a host-level error proves it executed - the same
-        // rule the v1 paths apply, so a disabled tool stays rescueable.
-        const error = data.error as { type?: unknown; message?: unknown } | undefined;
-        const refused = event.type === "session.tool.failed" && isV2RefusedTool(error);
-        if (!refused) {
-          state.toolUse = typeof data.name === "string" && data.name ? data.name : "unknown";
-          if (event.type === "session.tool.success" || isV2ExecutedTool(error)) {
-            state.toolExecuted = true;
-          }
-        }
-        return false;
-      }
-      if (event.type === "session.execution.failed") {
-        // A failure with no text is worse than useless: it looks like a
-        // successful empty turn. v2 carries the reason on the event.
-        const error = data.error as { message?: string; type?: string } | undefined;
-        const message =
-          typeof error?.message === "string" && error.message.trim()
-            ? error.message.trim()
-            : typeof error?.type === "string" && error.type.trim()
-              ? `OpenCode execution failed: ${error.type}`
-              : "OpenCode execution failed";
-        state.error = message;
-        state.stderr = (state.stderr + `\n${message}`).slice(-STDERR_LIMIT);
-        return true;
-      }
-      if (event.type === "session.execution.interrupted") {
-        state.error = "OpenCode interrupted the turn";
-        state.stderr = (state.stderr + `\n${state.error}`).slice(-STDERR_LIMIT);
-        return true;
-      }
-      return event.type === "session.execution.succeeded";
-    },
-  };
-}
 
 /**
  * Run one turn on the shared `opencode serve` (OpenCode v1) and pass text and
@@ -2573,20 +2341,8 @@ export async function runOpenCodeServerTurn(params: {
         if (/length|max.?tokens/i.test(String(part.reason ?? ""))) {
           state.finishReason = "length";
         }
-        const tokens = part.tokens;
-        if (!tokens) return false;
-        output.usage.input = Number(tokens.input ?? 0);
-        output.usage.output = Number(tokens.output ?? 0) + Number(tokens.reasoning ?? 0);
-        output.usage.cacheRead = Number(tokens.cache?.read ?? 0);
-        output.usage.cacheWrite = Number(tokens.cache?.write ?? 0);
-        output.usage.totalTokens = Number(
-          tokens.total ??
-            output.usage.input +
-              output.usage.output +
-              output.usage.cacheRead +
-              output.usage.cacheWrite,
-        );
-        calculateCost(model, output.usage);
+        if (!part.tokens) return false;
+        setStepUsage(model, output, part.tokens);
         return false;
       }
       if (part.type === "tool" && (part.state?.status === "completed" || part.state?.status === "error")) {
@@ -2669,62 +2425,86 @@ export async function runOpenCodeServerTurn(params: {
   return { code: finished ? 0 : null, state };
 }
 
-// Set once `opencode serve` failed to start for a binary, so later turns go
-// straight to `opencode run` instead of waiting on the server again.
-let serverUnavailableFor: string | undefined;
+/** A model reference as OpenCode v2's session API takes it. */
+type V2ServerModel = { id: string; providerID: string; variant?: string };
 
-/**
- * Body for `POST /api/session` on OpenCode v2. The agent must be explicit:
- * an omitted agent silently runs the user's default agent, and the bridge's
- * instructions never load. v2 names the model `{providerID, id}` (v1 used
- * `modelID`), and a `#variant` suffix on Pi's model id becomes `variant`.
- */
-export function v2SessionBody(
-  model: Pick<Model<Api>, "id">,
-  variant?: string,
-  directory?: string,
-): Record<string, unknown> {
-  const hash = model.id.indexOf("#");
-  const base = hash >= 0 ? model.id.slice(0, hash) : model.id;
-  const inlineVariant = hash >= 0 ? model.id.slice(hash + 1) : undefined;
-  const slash = base.indexOf("/");
-  const ref =
-    slash > 0
-      ? { providerID: base.slice(0, slash), id: base.slice(slash + 1) }
-      : { providerID: "opencode", id: base };
-  const chosen = variant?.trim() || inlineVariant?.trim();
+/** Split `opencode run -m provider/model[#variant]` into a v2 model reference. */
+function v2ServerModel(spec: string): V2ServerModel {
+  const hash = spec.indexOf("#");
+  const ref = hash >= 0 ? spec.slice(0, hash) : spec;
+  const variant = hash >= 0 ? spec.slice(hash + 1) : "";
+  const slash = ref.indexOf("/");
   return {
-    agent: AGENT_ID,
-    model: chosen ? { ...ref, variant: chosen } : ref,
-    // v2 ignores the `?directory=` query when it creates a session: the
-    // project comes from the server's cwd unless the body names it.
-    ...(directory ? { location: { directory } } : {}),
+    id: slash > 0 ? ref.slice(slash + 1) : ref,
+    providerID: slash > 0 ? ref.slice(0, slash) : "opencode",
+    ...(variant ? { variant } : {}),
   };
 }
 
-/** Body for `POST /api/session/{id}/prompt` on OpenCode v2. */
-export function v2PromptBody(
-  text: string,
-  files: Array<{ uri: string; name?: string }> = [],
-): Record<string, unknown> {
-  return files.length > 0 ? { text, files } : { text };
+// The text `opencode run` rejects a permission ask with. A bare reject ends
+// the whole v2 turn; a reject with a message only fails the tool call, and
+// this wording is the one isRefusedTool recognises as a refusal.
+const V2_PERMISSION_REJECT_MESSAGE =
+  "This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action.";
+
+// OpenCode v2 loads a directory's agents a second or two after the first
+// request that names it, so a turn waits for the bridge agent first.
+const V2_AGENT_READY_TIMEOUT_MS = 15_000;
+const V2_AGENT_READY_POLL_MS = 100;
+
+/**
+ * The OpenCode v2 server could not take the turn before it started, so the
+ * turn can still run through `opencode run`. `createdSessionId` names the
+ * session this attempt created, which nothing else will reuse.
+ */
+class V2ServerUnavailableError extends Error {
+  readonly createdSessionId: string | undefined;
+
+  constructor(message: string, createdSessionId: string | undefined) {
+    super(message);
+    this.name = "V2ServerUnavailableError";
+    this.createdSessionId = createdSessionId;
+  }
+}
+
+/** Wait until the v2 server has loaded the bridge agent for `directory`. */
+async function waitForV2Agent(
+  server: OpenCodeServer,
+  directory: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const deadline = Date.now() + V2_AGENT_READY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      await v2Request(server, "GET", `/api/agent/${AGENT_ID}?${v2LocationQuery(directory)}`, undefined, signal);
+      return;
+    } catch (error) {
+      if (signal.aborted || !/ failed with 404:/.test(String(error))) throw error;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`OpenCode did not load the ${AGENT_ID} agent within ${V2_AGENT_READY_TIMEOUT_MS}ms`);
+    }
+    await delay(V2_AGENT_READY_POLL_MS, undefined, { signal });
+  }
 }
 
 /**
- * Run one turn on the shared `opencode serve` (OpenCode v2) and pass text and
- * reasoning deltas to `sink` through {@link createV2EventMapper}.
+ * Run one turn on the shared `opencode serve` of OpenCode v2 and pass text
+ * and reasoning deltas to `sink` while the model writes them.
  *
- * Same result shape as {@link runOpenCodeServerTurn}: `code` is 0 once the
- * execution finishes and null when the turn was aborted or timed out.
+ * The result has the same shape as {@link runOpenCodeTurn}: `code` is 0 once
+ * the execution ends and null when the turn was aborted or timed out. A
+ * failure before the prompt is accepted throws V2ServerUnavailableError.
  */
-export async function runV2ServerTurn(params: {
+async function runOpenCodeV2ServerTurn(params: {
   server: OpenCodeServer;
   directory: string;
   /** Recorded session to continue; a new session is created otherwise. */
   sessionId?: string;
-  prompt: string;
-  files?: Array<{ uri: string; name?: string }>;
-  variant?: string;
+  serverModel: V2ServerModel;
+  text: string;
+  /** Forward reasoning, as `opencode run --thinking` prints it. */
+  reasoning: boolean;
   signal?: AbortSignal;
   timeoutMs: number;
   model: Model<Api>;
@@ -2732,8 +2512,7 @@ export async function runV2ServerTurn(params: {
   sink: OpenCodeStreamSink;
   onSessionId?: (sessionId: string) => void;
 }): Promise<{ code: number | null; state: OpenCodeTurnState }> {
-  const { server, directory, prompt, files, signal, timeoutMs, model, output, sink } =
-    params;
+  const { server, directory, text, reasoning, signal, timeoutMs, model, output, sink } = params;
   const state: OpenCodeTurnState = {
     text: "",
     thinking: "",
@@ -2751,112 +2530,140 @@ export async function runV2ServerTurn(params: {
     controller.abort();
   }, timeoutMs);
   const request = (method: string, path: string, payload?: unknown) =>
-    serverRequest(server, method, path, directory, payload, controller.signal);
-  const mapper = createV2EventMapper({
-    state,
-    sink,
-    agent: AGENT_ID,
-    model,
-    output,
-  });
+    v2Request(server, method, path, payload, controller.signal);
+
+  const toolNames = new Map<string, string>();
+  const partText = new Map<string, string>();
+  let forwarded = false;
+  const append = (partId: string, kind: "text" | "thinking", delta: string) => {
+    if (!delta) return;
+    forwarded = true;
+    partText.set(partId, (partText.get(partId) ?? "") + delta);
+    if (kind === "text") {
+      state.text += delta;
+      sink.text(partId, delta);
+    } else {
+      state.thinking += delta;
+      sink.thinking(partId, delta);
+    }
+  };
+  // A v2 part is a message's text or reasoning run at one ordinal.
+  const partId = (data: any, kind: "text" | "thinking") =>
+    `${kind}:${data.assistantMessageID}:${data.ordinal}`;
+  const toolFinished = (data: any, toolState: { status: string; error?: unknown }) => {
+    // Same rule as `opencode run`: a refused OpenCode tool changed nothing,
+    // a tool that executed fails the turn.
+    if (isRefusedTool(toolState)) return;
+    state.toolUse = toolNames.get(String(data.id)) ?? "unknown";
+    if (isExecutedTool(toolState)) state.toolExecuted = true;
+  };
+  let createdSessionId: string | undefined;
+
+  /** Handle one server event; returns true once the execution has ended. */
+  const handleEvent = async (event: ServerEvent): Promise<boolean> => {
+    const data = event.data ?? {};
+    // The v2 stream carries every session on the server.
+    if (data.sessionID !== state.sessionId) return false;
+    switch (event.type) {
+      case "session.text.delta":
+      case "session.reasoning.delta": {
+        const kind = event.type === "session.text.delta" ? "text" : "thinking";
+        if ((kind === "text" || reasoning) && typeof data.delta === "string") {
+          append(partId(data, kind), kind, data.delta);
+        }
+        return false;
+      }
+      case "session.text.ended":
+      case "session.reasoning.ended": {
+        // A finished part carries its full text: emit what is still missing.
+        const kind = event.type === "session.text.ended" ? "text" : "thinking";
+        const id = partId(data, kind);
+        const seen = partText.get(id) ?? "";
+        if ((kind === "text" || reasoning) && typeof data.text === "string" && data.text.startsWith(seen)) {
+          append(id, kind, data.text.slice(seen.length));
+        }
+        return false;
+      }
+      case "session.step.ended":
+        if (/length|max.?tokens/i.test(String(data.finish ?? ""))) {
+          state.finishReason = "length";
+        }
+        if (data.tokens) setStepUsage(model, output, data.tokens);
+        return false;
+      case "session.tool.input.started":
+        toolNames.set(String(data.id), String(data.name));
+        return false;
+      case "session.tool.success":
+        toolFinished(data, { status: "completed" });
+        return false;
+      case "session.tool.failed":
+        toolFinished(data, { status: "error", error: data.error });
+        return false;
+      case "permission.asked":
+        // `opencode run` auto-rejects asks, so the server does too. An ask
+        // that already settled answers 404.
+        await request(
+          "POST",
+          `/api/session/${state.sessionId}/permission/${data.id}/reply`,
+          { decision: "reject", message: V2_PERMISSION_REJECT_MESSAGE },
+        ).catch((error: unknown) => {
+          if (!/ failed with 404:/.test(String(error))) throw error;
+        });
+        return false;
+      case "session.execution.failed": {
+        const message = data.error?.message ?? data.error?.type;
+        state.error =
+          typeof message === "string" && message.trim() ? message.trim() : safeJson(data.error);
+        // The agent can still be loading; nothing reached Pi yet, so
+        // `opencode run` can take the turn.
+        if (!forwarded && isAgentNotFoundError(state.error)) {
+          throw new V2ServerUnavailableError(state.error, createdSessionId);
+        }
+        state.stderr = (state.stderr + `\n${state.error}`).slice(-STDERR_LIMIT);
+        return true;
+      }
+      case "session.execution.interrupted":
+        state.error = `OpenCode interrupted the turn (${String(data.reason ?? "unknown reason")})`;
+        state.stderr = (state.stderr + `\n${state.error}`).slice(-STDERR_LIMIT);
+        return true;
+      case "session.execution.succeeded":
+        return true;
+      default:
+        return false;
+    }
+  };
 
   let finished = false;
-  let asks = 0;
-  let totalAsks = 0;
-  let rescues = nativeToolRescues();
-  let events: AsyncGenerator<ServerEvent>;
   try {
-    // Subscribe first so no event published for the prompt is missed. This
-    // throws EventStreamClosedBeforeConnect when the stream ends before
-    // `server.connected`, which the caller turns into the `opencode run`
-    // fallback.
-    events = await subscribeEvents(
-      server,
-      directory,
-      controller.signal,
-      "/api/event",
-    );
+    // Subscribe first so no event published for the prompt is missed.
+    const events = await subscribeV2Events(server, controller.signal).catch((error: unknown) => {
+      throw new V2ServerUnavailableError(String((error as Error)?.message ?? error), undefined);
+    });
     try {
-      let sessionId = params.sessionId;
-      if (!sessionId) {
-        const created = await request(
-          "POST",
-          "/api/session",
-          v2SessionBody(model, params.variant, directory),
-        );
-        sessionId = created?.data?.id ?? created?.id;
-        if (typeof sessionId !== "string" || !sessionId) {
-          throw new Error("OpenCode did not return a session ID");
+      try {
+        await waitForV2Agent(server, directory, controller.signal);
+        let sessionId = params.sessionId;
+        if (!sessionId) {
+          const created = await request("POST", "/api/session", {
+            agent: AGENT_ID,
+            model: params.serverModel,
+            location: { directory },
+          });
+          sessionId = created?.data?.id;
+          if (typeof sessionId !== "string" || !sessionId) {
+            throw new Error("OpenCode did not return a session ID");
+          }
+          createdSessionId = sessionId;
         }
+        state.sessionId = sessionId;
+        params.onSessionId?.(sessionId);
+        await request("POST", `/api/session/${sessionId}/prompt`, { text });
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+        throw new V2ServerUnavailableError(String((error as Error)?.message ?? error), createdSessionId);
       }
-      state.sessionId = sessionId;
-      params.onSessionId?.(sessionId);
-      await request(
-        "POST",
-        `/api/session/${sessionId}/prompt`,
-        v2PromptBody(prompt, files),
-      );
       for await (const event of events) {
-        const v2 = event as V2ServerEvent;
-        if (v2.type === "permission.asked") {
-          // D4: reject with the bridge instruction, never with a bare reject.
-          const data = v2.data ?? {};
-          if (
-            state.sessionId &&
-            typeof data.sessionID === "string" &&
-            data.sessionID !== state.sessionId
-          ) {
-            continue;
-          }
-          asks += 1;
-          if (asks > V2_PERMISSION_ASK_LIMIT) {
-            // Answered asks are soft nudges; past the cap the model gets one
-            // explicit corrective prompt inside the same session, and the turn
-            // is interrupted only when that budget is spent too.
-            totalAsks += asks;
-            const canRescue = rescues > 0 && Boolean(state.sessionId);
-            if (!canRescue) {
-              // A model that keeps asking would loop forever: stop the turn the
-              // same way the v1 path does, with an error naming the count.
-              state.error = `OpenCode asked for native tools ${totalAsks} times; this bridge only accepts marker tool calls, so the turn was interrupted.`;
-              state.stderr = (state.stderr + `\n${state.error}`).slice(-STDERR_LIMIT);
-              await request(
-                "POST",
-                `/api/session/${state.sessionId}/interrupt`,
-              ).catch(() => undefined);
-              finished = true;
-              break;
-            }
-            rescues -= 1;
-            asks = 0;
-            // Reject the ask first so the session has no pending permission
-            // when the correction arrives, then restate the protocol.
-            await request(
-              "POST",
-              `/api/session/${state.sessionId}/permission/${String(data.id)}/reply`,
-              { decision: "reject", message: V2_PERMISSION_REJECTION_MESSAGE },
-            ).catch(() => undefined);
-            await request(
-              "POST",
-              `/api/session/${state.sessionId}/prompt`,
-              v2PromptBody(
-                buildNativeToolCorrection(
-                  typeof data.action === "string" && data.action
-                    ? data.action
-                    : "unknown",
-                ),
-              ),
-            ).catch(() => undefined);
-            continue;
-          }
-          await request(
-            "POST",
-            `/api/session/${state.sessionId}/permission/${String(data.id)}/reply`,
-            { decision: "reject", message: V2_PERMISSION_REJECTION_MESSAGE },
-          ).catch(() => undefined);
-          continue;
-        }
-        if (mapper.handle(v2)) {
+        if (await handleEvent(event)) {
           finished = true;
           break;
         }
@@ -2864,20 +2671,14 @@ export async function runV2ServerTurn(params: {
     } finally {
       await events.return(undefined).catch(() => undefined);
     }
-    if (!finished) {
-      // The stream connected and then ended without a terminal event: the
-      // turn is incomplete, and it is not the "server never came up" case
-      // that falls back to `opencode run`.
-      throw new Error("OpenCode event stream ended before the turn finished");
-    }
+    if (!finished) throw new Error("OpenCode event stream ended before the turn finished");
   } catch (error) {
     if (!controller.signal.aborted) throw error;
     if (state.sessionId) {
-      await serverRequest(
+      await v2Request(
         server,
         "POST",
         `/api/session/${state.sessionId}/interrupt`,
-        directory,
         undefined,
         AbortSignal.timeout(SESSION_DELETE_TIMEOUT_MS),
       ).catch(() => undefined);
@@ -2888,6 +2689,21 @@ export async function runV2ServerTurn(params: {
   }
 
   return { code: finished ? 0 : null, state };
+}
+
+// Set once `opencode serve` failed to start for a binary (or, on OpenCode
+// v2, failed before it accepted a prompt), so later turns go straight to
+// `opencode run` instead of waiting on the server again.
+let serverUnavailableFor: string | undefined;
+
+// In-session correction budget for a model that fires one of OpenCode's
+// disabled native tools. OPENCODE_PI_TOOL_RESCUES=0 restores the old
+// fail-fast behaviour.
+function nativeToolRescues(): number {
+  const env = process.env.OPENCODE_PI_TOOL_RESCUES?.trim();
+  if (!env) return 2;
+  const raw = Number(env);
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
 }
 
 /**
@@ -2904,6 +2720,19 @@ function correctionArgs(args: string[], sessionId: string): string[] {
   );
   out.push("--session", sessionId);
   return out;
+}
+
+/** Corrective follow-up sent inside the same OpenCode session. */
+function buildNativeToolCorrection(tool: string): string {
+  return [
+    `You invoked OpenCode's native "${tool}" tool. OpenCode tools are disabled`,
+    `in this session and nothing from that call reaches Pi.`,
+    `If you need Pi to run a tool, your entire response must contain only one`,
+    `or more tool-call blocks separated by whitespace:`,
+    `<pi_tool_call>{"name":"tool_name","arguments":{}}</pi_tool_call>`,
+    `Use only exact tool names from the earlier tool list. If you can answer`,
+    `without a tool, answer normally.`,
+  ].join("\n");
 }
 
 export function streamOpenCode(
@@ -3026,14 +2855,18 @@ export function streamOpenCode(
         | ModelThinkingLevel
         | undefined;
       const variant = model.thinkingLevelMap?.[requestedReasoning ?? "off"];
+      const v2ModelSpec =
+        typeof variant === "string" && variant.trim() && !model.id.includes("#")
+          ? `${model.id}#${variant}`
+          : model.id;
+      // The v2 server takes the same model and variant the CLI's `-m` names.
+      const v2Model = dialect === "v2" ? v2ServerModel(v2ModelSpec) : undefined;
       const args = dialect === "v2"
         ? [
             "run",
             "--standalone",
             "-m",
-            typeof variant === "string" && variant.trim() && !model.id.includes("#")
-              ? `${model.id}#${variant}`
-              : model.id,
+            v2ModelSpec,
             "--agent",
             AGENT_ID,
             "--format",
@@ -3068,15 +2901,6 @@ export function streamOpenCode(
       const turnTimeoutMs = resolveTurnTimeoutMs(options?.timeoutMs);
       const launcher = opencodeCommand();
       const bin = launcher.command;
-      // Resolved once, so the first turn and every in-session correction ask
-      // for the same reasoning variant instead of dropping it on the retry.
-      const serverVariant = requestedReasoning && requestedReasoning !== "off"
-        ? model.thinkingLevelMap?.[requestedReasoning]
-        : undefined;
-      const chosenVariant =
-        typeof serverVariant === "string" && serverVariant.trim()
-          ? serverVariant
-          : undefined;
       let serverBaseBody:
         | {
             agent: string;
@@ -3085,20 +2909,21 @@ export function streamOpenCode(
           }
         | undefined;
       let turn: { code: number | null; state: OpenCodeTurnState } | undefined;
-      // Both dialects stream through `opencode serve`; only the wire differs.
-      if (streamingEnabled() && serverUnavailableFor !== bin) {
+      if (dialect === "v1" && streamingEnabled() && serverUnavailableFor !== bin) {
+        const serverVariant = requestedReasoning && requestedReasoning !== "off"
+          ? model.thinkingLevelMap?.[requestedReasoning]
+          : undefined;
         const slash = model.id.indexOf("/");
-        // v2 builds its own session and prompt bodies, so only v1 needs this.
-        if (dialect === "v1") {
-          serverBaseBody = {
-            agent: AGENT_ID,
-            model: slash > 0
-              ? { providerID: model.id.slice(0, slash), modelID: model.id.slice(slash + 1) }
-              : { providerID: "opencode", modelID: model.id },
-            ...(chosenVariant ? { variant: chosenVariant } : {}),
-          };
-        }
-        const body = serverBaseBody && {
+        serverBaseBody = {
+          agent: AGENT_ID,
+          model: slash > 0
+            ? { providerID: model.id.slice(0, slash), modelID: model.id.slice(slash + 1) }
+            : { providerID: "opencode", modelID: model.id },
+          ...(typeof serverVariant === "string" && serverVariant.trim()
+            ? { variant: serverVariant }
+            : {}),
+        };
+        const body = {
           ...serverBaseBody,
           // The same file parts `opencode run --file` sends.
           parts: [
@@ -3111,9 +2936,6 @@ export function streamOpenCode(
             { type: "text", text: prompt },
           ],
         };
-        const serverSessionId = isContinuation
-          ? piState?.opencodeSessionId
-          : undefined;
         let serverStarted = false;
         try {
           turn = await withOpenCodeServer(
@@ -3122,32 +2944,10 @@ export function streamOpenCode(
             (server) => {
               serverStarted = true;
               streamed = true;
-              if (dialect === "v2") {
-                return runV2ServerTurn({
-                  server,
-                  directory: sessionDir,
-                  sessionId: serverSessionId,
-                  prompt,
-                  // The same files `opencode run --file` sends.
-                  files: imagePaths.map((path) => ({
-                    uri: pathToFileURL(path).href,
-                    name: basename(path),
-                  })),
-                  variant: chosenVariant,
-                  signal: options?.signal,
-                  timeoutMs: turnTimeoutMs,
-                  model,
-                  output,
-                  sink,
-                  onSessionId: (id) => {
-                    capturedSessionId = id;
-                  },
-                });
-              }
               return runOpenCodeServerTurn({
                 server,
                 directory: sessionDir,
-                sessionId: serverSessionId,
+                sessionId: isContinuation ? piState?.opencodeSessionId : undefined,
                 body,
                 signal: options?.signal,
                 timeoutMs: turnTimeoutMs,
@@ -3159,36 +2959,65 @@ export function streamOpenCode(
                 },
               });
             },
-            // `--pure` exists only in v1; on v2 it would drop the config,
-            // plugins and MCP servers the CLI path inherits.
-            { pure: dialect === "v1" },
           );
         } catch (error) {
-          const v2StreamClosed =
-            dialect === "v2" && error instanceof EventStreamClosedBeforeConnect;
-          if ((serverStarted && !v2StreamClosed) || options?.signal?.aborted) {
+          if (serverStarted || options?.signal?.aborted) throw error;
+          // `opencode serve` did not start, so this CLI runs every turn
+          // through `opencode run` instead.
+          serverUnavailableFor = bin;
+        }
+      } else if (
+        v2Model &&
+        streamingEnabled() &&
+        serverUnavailableFor !== bin &&
+        // `opencode run` attaches images with `--file`; image turns stay there.
+        imagePaths.length === 0 &&
+        // A session continues on the server only after a server turn with
+        // the same variant; once the CLI touched it, it stays on the CLI.
+        (!isContinuation ||
+          (piState?.transport === "server" && piState.variant === v2Model.variant))
+      ) {
+        let serverReached = false;
+        try {
+          turn = await withOpenCodeServer(
+            launcher,
+            { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
+            (server) => {
+              serverReached = true;
+              return runOpenCodeV2ServerTurn({
+                server,
+                directory: sessionDir,
+                sessionId: isContinuation ? piState?.opencodeSessionId : undefined,
+                serverModel: v2Model,
+                text: prompt,
+                reasoning: Boolean(requestedReasoning && requestedReasoning !== "off"),
+                signal: options?.signal,
+                timeoutMs: turnTimeoutMs,
+                model,
+                output,
+                sink,
+                onSessionId: (id) => {
+                  capturedSessionId = id;
+                },
+              });
+            },
+            "v2",
+          );
+          streamed = true;
+        } catch (error) {
+          if (
+            options?.signal?.aborted ||
+            (serverReached && !(error instanceof V2ServerUnavailableError))
+          ) {
             throw error;
           }
-          // `opencode serve` did not start, or (v2) its event stream closed
-          // before `server.connected`; this CLI runs every turn through
-          // `opencode run` instead. Nothing the server produced is used from
-          // here on, so the finalizer must read the `opencode run` reply: with
-          // `streamed` still set, the fallback's text was dropped and the turn
-          // failed as an empty response.
-          streamed = false;
-          serverUnavailableFor = bin;
-          if (dialect === "v2") {
-            // One notice: the turn still answers, but without streaming.
-            const ui = (context as {
-              ui?: { notify?: (msg: string, level: string) => void };
-            }).ui;
-            if (ui?.notify) {
-              ui.notify(
-                "opencode-pi: the OpenCode v2 server did not stream this turn; it ran through `opencode run` instead.",
-                "warning",
-              );
-            }
+          if (error instanceof V2ServerUnavailableError && error.createdSessionId) {
+            // The server shares OpenCode's session store, so the session it
+            // created would outlive the turn; `opencode run` starts afresh.
+            deleteOpenCodeSession(error.createdSessionId);
+            capturedSessionId = undefined;
           }
+          serverUnavailableFor = bin;
         }
       }
       turn ??= await runOpenCodeTurn({
@@ -3223,7 +3052,7 @@ export function streamOpenCode(
       // A model that fires a disabled OpenCode-native tool gets a bounded
       // corrective follow-up inside the same OpenCode session instead of a
       // dead turn; only an exhausted budget produces the error. The retry
-      // stays on the path the turn used: streamed v1 turns correct through
+      // stays on the path the turn used: streamed turns correct through
       // `opencode serve`, everything else through `opencode run`. A tool
       // that actually executed on the host — completed, or errored with an
       // OS-level failure — is never rescued: the work already happened, so
@@ -3253,8 +3082,7 @@ export function streamOpenCode(
           );
         }
         const correctionPrompt = buildNativeToolCorrection(state.toolUse);
-        // v2 has no `serverBaseBody`: its own API carries the correction.
-        if (streamed && (dialect === "v2" || serverBaseBody)) {
+        if (streamed && serverBaseBody) {
           // Close the current content block and restart the marker filter:
           // the rescued reply is a fresh stream, and the old filter may
           // still hold a partial marker tail from the failed attempt.
@@ -3267,25 +3095,6 @@ export function streamOpenCode(
               { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
               (server) => {
                 retryServerStarted = true;
-                if (dialect === "v2") {
-                  // The v1 wire would post `prompt_async` to endpoints v2 does
-                  // not serve, so the correction stays on the v2 API.
-                  return runV2ServerTurn({
-                    server,
-                    directory: sessionDir,
-                    sessionId: capturedSessionId,
-                    prompt: correctionPrompt,
-                    variant: chosenVariant,
-                    signal: options?.signal,
-                    timeoutMs: turnTimeoutMs,
-                    model,
-                    output,
-                    sink,
-                    onSessionId: (id) => {
-                      capturedSessionId = id;
-                    },
-                  });
-                }
                 return runOpenCodeServerTurn({
                   server,
                   directory: sessionDir,
@@ -3293,7 +3102,7 @@ export function streamOpenCode(
                   // Text-only correction: the session already holds the
                   // original images, and file parts must not be re-attached.
                   body: {
-                    ...serverBaseBody!,
+                    ...serverBaseBody,
                     parts: [{ type: "text", text: correctionPrompt }],
                   },
                   signal: options?.signal,
@@ -3306,15 +3115,51 @@ export function streamOpenCode(
                   },
                 });
               },
-              // The same launch the first turn used: a bare command name drops
-              // a shim's `node <entrypoint>` prefix, and a different `pure`
-              // restarts the running server.
-              { pure: dialect === "v1" },
             );
             continue;
           } catch (error) {
             if (retryServerStarted || options?.signal?.aborted) throw error;
             // The server is gone mid-turn; finish the rescue on the CLI path.
+            serverUnavailableFor = bin;
+            streamed = false;
+          }
+        } else if (streamed && v2Model) {
+          closeOpen();
+          filter = createMarkerStreamFilter();
+          let retryServerReached = false;
+          try {
+            turnResult = await withOpenCodeServer(
+              launcher,
+              { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
+              (server) => {
+                retryServerReached = true;
+                return runOpenCodeV2ServerTurn({
+                  server,
+                  directory: sessionDir,
+                  sessionId: capturedSessionId,
+                  serverModel: v2Model,
+                  text: correctionPrompt,
+                  reasoning: Boolean(requestedReasoning && requestedReasoning !== "off"),
+                  signal: options?.signal,
+                  timeoutMs: turnTimeoutMs,
+                  model,
+                  output,
+                  sink,
+                  onSessionId: (id) => {
+                    capturedSessionId = id;
+                  },
+                });
+              },
+              "v2",
+            );
+            continue;
+          } catch (error) {
+            if (
+              options?.signal?.aborted ||
+              (retryServerReached && !(error instanceof V2ServerUnavailableError))
+            ) {
+              throw error;
+            }
             serverUnavailableFor = bin;
             streamed = false;
           }
@@ -3421,6 +3266,8 @@ export function streamOpenCode(
         piState.toolsKey = serializeTools(resolveTurnTools(context));
         piState.systemPrompt = resolveTurnSystemPrompt(context);
         piState.sentParts = transcriptParts;
+        piState.transport = streamed ? "server" : "cli";
+        piState.variant = v2Model?.variant;
       } else {
         deleteOpenCodeSession(capturedSessionId);
       }
@@ -3576,7 +3423,7 @@ function statusLines(): string[] {
   );
   lines.push(
     streamingEnabled()
-      ? "Streaming: OpenCode v1 replies stream through opencode serve; v2 replies arrive when each part finishes."
+      ? "Streaming: OpenCode replies stream through opencode serve; OpenCode v2 image turns, and v2 sessions opencode run last continued, stay on opencode run."
       : "Streaming: off (OPENCODE_PI_STREAM); replies arrive when each part finishes.",
   );
   lines.push(
@@ -3734,7 +3581,7 @@ export default async function opencodePiExtension(pi: ExtensionAPI) {
             "Usage: /opencode-pi [status|models|test|update|help]",
             "Set OPENCODE_PI_BIN to override the opencode executable.",
             "Set OPENCODE_PI_MODELS to register a custom comma-separated model list.",
-            "Set OPENCODE_PI_STREAM=0 to run OpenCode v1 turns through opencode run instead of streaming them.",
+            "Set OPENCODE_PI_STREAM=0 to run OpenCode turns through opencode run instead of streaming them.",
             "Set OPENCODE_PI_TOOL_RESCUES=0 to fail immediately on disabled native tool calls instead of retrying in-session (default: 2).",
           ].join("\n"),
           "info",

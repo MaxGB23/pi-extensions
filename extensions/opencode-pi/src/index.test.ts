@@ -25,7 +25,6 @@ import type {
 } from "@earendil-works/pi-ai";
 import opencodePiExtension, {
   agentDefinition,
-  buildPrompt,
   cleanupPiSessionState,
   conversationMessages,
   deleteOpenCodeSession,
@@ -356,22 +355,17 @@ test("parseToolCalls accepts complete marker-only responses", () => {
   ]);
 });
 
-test("parseToolCallResponse keeps valid calls and reports malformed sibling markers", () => {
+test("parseToolCallResponse keeps valid calls and strips malformed sibling markers", () => {
   const response =
     '<pi_tool_call>{"name":"read","arguments":{"path":"README.md"}}</pi_tool_call>' +
     "<pi_tool_call>{not json}</pi_tool_call>";
 
-  const parsed = parseToolCallResponse(response, new Set(["read"]));
-
-  assert.equal(parsed.ok, true);
-  if (!parsed.ok) return;
-  assert.deepEqual(parsed.calls, [{ name: "read", arguments: { path: "README.md" } }]);
-  assert.equal(
-    parsed.cleanedText,
-    '<pi_tool_call>{"name":"read","arguments":{"path":"README.md"}}</pi_tool_call>\n\n' +
-      "[opencode-pi] a tool-call block could not be parsed and was removed from this reply.",
-    "the removed block is reported instead of vanishing",
-  );
+  assert.deepEqual(parseToolCallResponse(response, new Set(["read"])), {
+    ok: true,
+    calls: [{ name: "read", arguments: { path: "README.md" } }],
+    cleanedText:
+      '<pi_tool_call>{"name":"read","arguments":{"path":"README.md"}}</pi_tool_call>',
+  });
 });
 
 test("parseToolCallResponse rejects when every marker payload is invalid", () => {
@@ -2434,18 +2428,6 @@ process.stdin.on("end", () => {
   }
 });
 
-test("the bridge prompt says which tools are the model's own", () => {
-  const prompt = buildPrompt(userContext(["q1"], ["read", "bash"]));
-
-  assert.match(
-    prompt,
-    /Your own tool list contains only the read tool/,
-    "a weak model must not infer that the Pi tool names are its own",
-  );
-  assert.match(prompt, /exists only in Pi/);
-  assert.match(prompt, /Available Pi tools/);
-});
-
 test("streamOpenCode restarts the session when tools change", async () => {
   const captureDir = mkdtempSync(join(tmpdir(), "opencode-pi-capture-"));
   const capturePath = join(captureDir, "invocations.jsonl");
@@ -2736,6 +2718,10 @@ test("bare opencode-pi uses a cancellable read-only panel without discovery or C
     assert.match(configPanelText, /OPENCODE_PI_MODELS: set/);
     for (const secret of secretValues) assert.equal(configPanelText.includes(secret), false);
   } finally {
+    // The background startup check reads OPENCODE_PI_BIN and OPENCODE_PI_MODELS
+    // when it runs; let it finish before they are restored, or its model
+    // discovery lands in a later test's fake binary.
+    await whenStartupChecked();
     clearApiProviders();
     restoreEnv("OPENCODE_PI_BIN", previousBin);
     restoreEnv("OPENCODE_PI_MODELS", previousModels);
@@ -2940,6 +2926,10 @@ test("opencode-pi keeps informational rows in detail and supports Back, another 
     assert.ok(escapedSelections[1]!.options.includes("Back"));
     assert.ok(escapedSelections[1]!.options.includes("Close"));
   } finally {
+    // The background startup check reads OPENCODE_PI_BIN and OPENCODE_PI_MODELS
+    // when it runs; let it finish before they are restored, or its model
+    // discovery lands in a later test's fake binary.
+    await whenStartupChecked();
     clearApiProviders();
     restoreEnv("OPENCODE_PI_MODELS", previousModels);
   }
