@@ -1014,6 +1014,77 @@ test("a v2 tool that ran fails the turn while a refused one does not", () => {
   assert.equal(state.toolUse, "shell", "a tool that ran fails the turn");
 });
 
+// D1: a v2 tool that ran changed the host, so the turn must fail instead of
+// being rescued. `toolExecuted` is the flag the rescue loop checks first, and
+// the v2 mapper never set it; a disabled tool stays a soft nudge.
+test("a v2 tool that executed is never rescued", () => {
+  const succeeded = freshState();
+  createV2EventMapper({ state: succeeded, sink: collector().sink }).handle(
+    event("session.tool.success", { sessionID: SESSION, name: "shell" }),
+  );
+  assert.equal(succeeded.toolUse, "shell", "a tool that ran fails the turn");
+  assert.equal(
+    succeeded.toolExecuted,
+    true,
+    "an executed tool must fail the turn, never be rescued",
+  );
+
+  const osFailed = freshState();
+  createV2EventMapper({ state: osFailed, sink: collector().sink }).handle(
+    event("session.tool.failed", {
+      sessionID: SESSION,
+      name: "shell",
+      error: { type: "tool.error", message: "EACCES: permission denied, open '/a'" },
+    }),
+  );
+  assert.equal(osFailed.toolUse, "shell", "a tool that ran and failed still fails the turn");
+  assert.equal(
+    osFailed.toolExecuted,
+    true,
+    "an executed tool must fail the turn, never be rescued",
+  );
+
+  // v2 nests some reasons under `data`, and a missed OS error there would
+  // rescue a turn whose tool already ran.
+  const nestedFailed = freshState();
+  createV2EventMapper({ state: nestedFailed, sink: collector().sink }).handle(
+    event("session.tool.failed", {
+      sessionID: SESSION,
+      name: "shell",
+      error: { type: "tool.error", data: { message: "ENOENT: no such file, open '/a'" } },
+    }),
+  );
+  assert.equal(
+    nestedFailed.toolExecuted,
+    true,
+    "an executed tool must fail the turn, never be rescued",
+  );
+
+  // The mirrored v1 rule: a tool OpenCode refused or disabled never ran, so it
+  // sets `toolUse` only and the in-session correction can still rescue it.
+  const disabled = freshState();
+  createV2EventMapper({ state: disabled, sink: collector().sink }).handle(
+    event("session.tool.failed", {
+      sessionID: SESSION,
+      name: "shell",
+      error: { type: "tool.error", message: "Tool bash is disabled" },
+    }),
+  );
+  assert.equal(disabled.toolUse, "shell", "a disabled tool is still tool use");
+  assert.equal(disabled.toolExecuted, undefined, "a disabled tool never executed");
+
+  const refused = freshState();
+  createV2EventMapper({ state: refused, sink: collector().sink }).handle(
+    event("session.tool.failed", {
+      sessionID: SESSION,
+      name: "shell",
+      error: { type: "permission.rejected", message: "declined" },
+    }),
+  );
+  assert.equal(refused.toolUse, undefined, "a refused tool changed nothing");
+  assert.equal(refused.toolExecuted, undefined, "a refused tool never executed");
+});
+
 // T6: a turn that never finishes must be bounded by the caller's abort or the
 // turn timeout, and both paths must interrupt the execution and close the
 // subscription instead of leaving a reader attached to a dead server.

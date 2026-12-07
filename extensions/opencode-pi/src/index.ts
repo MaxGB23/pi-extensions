@@ -2093,6 +2093,20 @@ function isV2RefusedTool(
   return OPENCODE_PERMISSION_REJECTION.test(String(error?.message ?? ""));
 }
 
+/**
+ * Whether a v2 tool failure shows the tool actually ran on the host. v2 puts
+ * the reason in `error.message`, and the OS-level anchors are the same ones the
+ * v1 path uses: a "disabled" or "denied" refusal is not execution.
+ */
+function isV2ExecutedTool(
+  error: { message?: unknown; data?: { message?: unknown } } | undefined,
+): boolean {
+  // v2 carries the reason either flat or nested under `data`, the same two
+  // shapes `session.error` already reads.
+  const text = error?.message ?? error?.data?.message;
+  return OPENCODE_EXECUTED_TOOL_ERROR.test(String(text ?? ""));
+}
+
 const OPENCODE_EXECUTED_TOOL_ERROR =
   /\bE(?:ACCES|PERM|NOENT|EXIST|ISDIR|NOTDIR|ROFS|TIMEDOUT|CONNREFUSED)\b/i;
 
@@ -2424,13 +2438,17 @@ export function createV2EventMapper(params: {
         return false;
       }
       if (event.type === "session.tool.success" || event.type === "session.tool.failed") {
-        // D1: `session.tool.called` fires before the permission decision, so it
-        // proves nothing. A refused tool changed nothing; one that ran fails the
-        // turn on the v1 path by setting `toolUse`, and v2 does the same.
+        // `session.tool.called` fires before the permission decision, so it
+        // proves nothing. A refused tool changed nothing; one that ran fails
+        // the turn, and only a host-level error proves it executed - the same
+        // rule the v1 paths apply, so a disabled tool stays rescueable.
         const error = data.error as { type?: unknown; message?: unknown } | undefined;
         const refused = event.type === "session.tool.failed" && isV2RefusedTool(error);
         if (!refused) {
           state.toolUse = typeof data.name === "string" && data.name ? data.name : "unknown";
+          if (event.type === "session.tool.success" || isV2ExecutedTool(error)) {
+            state.toolExecuted = true;
+          }
         }
         return false;
       }
@@ -3050,6 +3068,15 @@ export function streamOpenCode(
       const turnTimeoutMs = resolveTurnTimeoutMs(options?.timeoutMs);
       const launcher = opencodeCommand();
       const bin = launcher.command;
+      // Resolved once, so the first turn and every in-session correction ask
+      // for the same reasoning variant instead of dropping it on the retry.
+      const serverVariant = requestedReasoning && requestedReasoning !== "off"
+        ? model.thinkingLevelMap?.[requestedReasoning]
+        : undefined;
+      const chosenVariant =
+        typeof serverVariant === "string" && serverVariant.trim()
+          ? serverVariant
+          : undefined;
       let serverBaseBody:
         | {
             agent: string;
@@ -3060,38 +3087,30 @@ export function streamOpenCode(
       let turn: { code: number | null; state: OpenCodeTurnState } | undefined;
       // Both dialects stream through `opencode serve`; only the wire differs.
       if (streamingEnabled() && serverUnavailableFor !== bin) {
-        const serverVariant = requestedReasoning && requestedReasoning !== "off"
-          ? model.thinkingLevelMap?.[requestedReasoning]
-          : undefined;
-        const chosenVariant =
-          typeof serverVariant === "string" && serverVariant.trim()
-            ? serverVariant
-            : undefined;
         const slash = model.id.indexOf("/");
-        serverBaseBody = {
-          agent: AGENT_ID,
-          model: slash > 0
-            ? { providerID: model.id.slice(0, slash), modelID: model.id.slice(slash + 1) }
-            : { providerID: "opencode", modelID: model.id },
-          ...(typeof serverVariant === "string" && serverVariant.trim()
-            ? { variant: serverVariant }
-            : {}),
+        // v2 builds its own session and prompt bodies, so only v1 needs this.
+        if (dialect === "v1") {
+          serverBaseBody = {
+            agent: AGENT_ID,
+            model: slash > 0
+              ? { providerID: model.id.slice(0, slash), modelID: model.id.slice(slash + 1) }
+              : { providerID: "opencode", modelID: model.id },
+            ...(chosenVariant ? { variant: chosenVariant } : {}),
+          };
+        }
+        const body = serverBaseBody && {
+          ...serverBaseBody,
+          // The same file parts `opencode run --file` sends.
+          parts: [
+            ...imagePaths.map((path, index) => ({
+              type: "file",
+              mime: images[index]!.mimeType,
+              filename: basename(path),
+              url: pathToFileURL(path).href,
+            })),
+            { type: "text", text: prompt },
+          ],
         };
-        const body = dialect === "v2"
-          ? undefined
-          : {
-              ...serverBaseBody,
-              // The same file parts `opencode run --file` sends.
-              parts: [
-                ...imagePaths.map((path, index) => ({
-                  type: "file",
-                  mime: images[index]!.mimeType,
-                  filename: basename(path),
-                  url: pathToFileURL(path).href,
-                })),
-                { type: "text", text: prompt },
-              ],
-            };
         const serverSessionId = isContinuation
           ? piState?.opencodeSessionId
           : undefined;
@@ -3234,7 +3253,8 @@ export function streamOpenCode(
           );
         }
         const correctionPrompt = buildNativeToolCorrection(state.toolUse);
-        if (streamed && serverBaseBody) {
+        // v2 has no `serverBaseBody`: its own API carries the correction.
+        if (streamed && (dialect === "v2" || serverBaseBody)) {
           // Close the current content block and restart the marker filter:
           // the rescued reply is a fresh stream, and the old filter may
           // still hold a partial marker tail from the failed attempt.
@@ -3243,10 +3263,29 @@ export function streamOpenCode(
           let retryServerStarted = false;
           try {
             turnResult = await withOpenCodeServer(
-              bin,
+              launcher,
               { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
               (server) => {
                 retryServerStarted = true;
+                if (dialect === "v2") {
+                  // The v1 wire would post `prompt_async` to endpoints v2 does
+                  // not serve, so the correction stays on the v2 API.
+                  return runV2ServerTurn({
+                    server,
+                    directory: sessionDir,
+                    sessionId: capturedSessionId,
+                    prompt: correctionPrompt,
+                    variant: chosenVariant,
+                    signal: options?.signal,
+                    timeoutMs: turnTimeoutMs,
+                    model,
+                    output,
+                    sink,
+                    onSessionId: (id) => {
+                      capturedSessionId = id;
+                    },
+                  });
+                }
                 return runOpenCodeServerTurn({
                   server,
                   directory: sessionDir,
@@ -3254,7 +3293,7 @@ export function streamOpenCode(
                   // Text-only correction: the session already holds the
                   // original images, and file parts must not be re-attached.
                   body: {
-                    ...serverBaseBody,
+                    ...serverBaseBody!,
                     parts: [{ type: "text", text: correctionPrompt }],
                   },
                   signal: options?.signal,
@@ -3267,6 +3306,10 @@ export function streamOpenCode(
                   },
                 });
               },
+              // The same launch the first turn used: a bare command name drops
+              // a shim's `node <entrypoint>` prefix, and a different `pure`
+              // restarts the running server.
+              { pure: dialect === "v1" },
             );
             continue;
           } catch (error) {
