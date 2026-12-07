@@ -193,6 +193,7 @@ async function showOpenCodePanel(ctx: any): Promise<void> {
         `OPENCODE_PI_BIN: ${panelEnvState("OPENCODE_PI_BIN")}`,
         `OPENCODE_PI_MODELS: ${panelEnvState("OPENCODE_PI_MODELS")}`,
         `OPENCODE_PI_STREAM: ${panelEnvState("OPENCODE_PI_STREAM")}`,
+        `OPENCODE_PI_TOOL_RESCUES: ${panelEnvState("OPENCODE_PI_TOOL_RESCUES")}`,
       ]);
       if (detail === "close") return;
       continue;
@@ -2086,6 +2087,17 @@ function isV2RefusedTool(
   return OPENCODE_PERMISSION_REJECTION.test(String(error?.message ?? ""));
 }
 
+const OPENCODE_EXECUTED_TOOL_ERROR =
+  /\bE(?:ACCES|PERM|NOENT|EXIST|ISDIR|NOTDIR|ROFS|TIMEDOUT|CONNREFUSED)\b/i;
+
+/** Whether a native tool state shows the tool actually ran on the host. */
+function isExecutedTool(toolState: { status?: string; error?: unknown } | undefined): boolean {
+  if (toolState?.status === "completed") return true;
+  if (toolState?.status !== "error" || isRefusedTool(toolState)) return false;
+  const error = toolState.error as { message?: unknown } | string | undefined;
+  const text = typeof error === "object" && error !== null ? error.message : error;
+  return OPENCODE_EXECUTED_TOOL_ERROR.test(String(text ?? ""));
+}
 
 async function createTempAgentDir(dialect: CliDialect): Promise<string> {
   // realpath keeps PWD and the spawn cwd identical where tmpdir is a symlink
@@ -2129,6 +2141,7 @@ export type OpenCodeTurnState = {
   stderr: string;
   sessionId?: string;
   toolUse?: string;
+  toolExecuted?: boolean;
   error?: string;
   finishReason: "stop" | "length";
   timedOut: boolean;
@@ -2253,6 +2266,7 @@ export async function runOpenCodeTurn(params: {
       // that ran and failed (e.g. EACCES "permission denied") still executed.
       if (!isRefusedTool(event.part?.state)) {
         state.toolUse = event.part?.tool ? String(event.part.tool) : "unknown";
+        if (isExecutedTool(event.part?.state)) state.toolExecuted = true;
       }
       return;
     }
@@ -2554,7 +2568,10 @@ export async function runOpenCodeServerTurn(params: {
       if (part.type === "tool" && (part.state?.status === "completed" || part.state?.status === "error")) {
         // Same rule as `opencode run`: a refused OpenCode tool changed
         // nothing, a tool that executed fails the turn.
-        if (!isRefusedTool(part.state)) state.toolUse = part.tool ? String(part.tool) : "unknown";
+        if (!isRefusedTool(part.state)) {
+          state.toolUse = part.tool ? String(part.tool) : "unknown";
+          if (isExecutedTool(part.state)) state.toolExecuted = true;
+        }
       }
       return false;
     }
@@ -2847,6 +2864,22 @@ export async function runV2ServerTurn(params: {
   return { code: finished ? 0 : null, state };
 }
 
+/**
+ * Rebuild argv for an in-session correction retry: `--session <id>` points at
+ * the captured OpenCode session, and `--file <path>` image arguments from the
+ * original turn are dropped — the images are already in the session and a
+ * correction is text-only.
+ */
+function correctionArgs(args: string[], sessionId: string): string[] {
+  const out = args.filter(
+    (arg, index) =>
+      !["--session", "--file"].includes(arg) &&
+      !["--session", "--file"].includes(args[index - 1] ?? ""),
+  );
+  out.push("--session", sessionId);
+  return out;
+}
+
 export function streamOpenCode(
   model: Model<Api>,
   context: Context,
@@ -2884,7 +2917,7 @@ export function streamOpenCode(
     // part becomes one Pi content block, closed when the next one starts,
     // and text passes the marker filter first.
     let streamed = false;
-    const filter = createMarkerStreamFilter();
+    let filter = createMarkerStreamFilter();
     let open: { partId: string; index: number } | undefined;
     let visibleText = "";
     const closeOpen = () => {
@@ -3009,6 +3042,13 @@ export function streamOpenCode(
       const turnTimeoutMs = resolveTurnTimeoutMs(options?.timeoutMs);
       const launcher = opencodeCommand();
       const bin = launcher.command;
+      let serverBaseBody:
+        | {
+            agent: string;
+            model: { providerID: string; modelID: string };
+            variant?: string;
+          }
+        | undefined;
       let turn: { code: number | null; state: OpenCodeTurnState } | undefined;
       // Both dialects stream through `opencode serve`; only the wire differs.
       if (streamingEnabled() && serverUnavailableFor !== bin) {
@@ -3020,14 +3060,19 @@ export function streamOpenCode(
             ? serverVariant
             : undefined;
         const slash = model.id.indexOf("/");
+        serverBaseBody = {
+          agent: AGENT_ID,
+          model: slash > 0
+            ? { providerID: model.id.slice(0, slash), modelID: model.id.slice(slash + 1) }
+            : { providerID: "opencode", modelID: model.id },
+          ...(typeof serverVariant === "string" && serverVariant.trim()
+            ? { variant: serverVariant }
+            : {}),
+        };
         const body = dialect === "v2"
           ? undefined
           : {
-              agent: AGENT_ID,
-              model: slash > 0
-                ? { providerID: model.id.slice(0, slash), modelID: model.id.slice(slash + 1) }
-                : { providerID: "opencode", modelID: model.id },
-              ...(chosenVariant ? { variant: chosenVariant } : {}),
+              ...serverBaseBody,
               // The same file parts `opencode run --file` sends.
               parts: [
                 ...imagePaths.map((path, index) => ({
@@ -3148,26 +3193,98 @@ export function streamOpenCode(
           output,
         });
       }
-      const { code, state } = turn;
-      capturedSessionId = state.sessionId ?? capturedSessionId;
+      // A model that fires a disabled OpenCode-native tool gets a bounded
+      // corrective follow-up inside the same OpenCode session instead of a
+      // dead turn; only an exhausted budget produces the error. The retry
+      // stays on the path the turn used: streamed v1 turns correct through
+      // `opencode serve`, everything else through `opencode run`. A tool
+      // that actually executed on the host — completed, or errored with an
+      // OS-level failure — is never rescued: the work already happened, so
+      // the turn always fails.
+      let turnResult = turn;
+      let toolRescues = nativeToolRescues();
+      for (;;) {
+        const { code, state } = turnResult;
+        capturedSessionId = state.sessionId ?? capturedSessionId;
 
-      if (options?.signal?.aborted) {
-        throw new Error("Request was aborted");
+        if (options?.signal?.aborted) {
+          throw new Error("Request was aborted");
+        }
+        if (state.timedOut) {
+          throw new Error(`opencode timed out after ${turnTimeoutMs}ms`);
+        }
+        if (code !== 0) {
+          throw new Error(
+            state.stderr.trim() || `opencode exited with code ${code}`,
+          );
+        }
+        if (state.error) throw new Error(state.error);
+        if (!state.toolUse) break;
+        if (state.toolExecuted || toolRescues-- <= 0 || !capturedSessionId) {
+          throw new Error(
+            `OpenCode attempted to use its disabled native tool (${JSON.stringify(state.toolUse)}). Retry the request; Pi tools must be requested with <pi_tool_call>{"name":"...","arguments":{}}</pi_tool_call> markers.`,
+          );
+        }
+        const correctionPrompt = buildNativeToolCorrection(state.toolUse);
+        if (streamed && serverBaseBody) {
+          // Close the current content block and restart the marker filter:
+          // the rescued reply is a fresh stream, and the old filter may
+          // still hold a partial marker tail from the failed attempt.
+          closeOpen();
+          filter = createMarkerStreamFilter();
+          let retryServerStarted = false;
+          try {
+            turnResult = await withOpenCodeServer(
+              bin,
+              { ...process.env, OPENCODE_DISABLE_UPDATE_CHECK: "1" },
+              (server) => {
+                retryServerStarted = true;
+                return runOpenCodeServerTurn({
+                  server,
+                  directory: sessionDir,
+                  sessionId: capturedSessionId,
+                  // Text-only correction: the session already holds the
+                  // original images, and file parts must not be re-attached.
+                  body: {
+                    ...serverBaseBody,
+                    parts: [{ type: "text", text: correctionPrompt }],
+                  },
+                  signal: options?.signal,
+                  timeoutMs: turnTimeoutMs,
+                  model,
+                  output,
+                  sink,
+                  onSessionId: (id) => {
+                    capturedSessionId = id;
+                  },
+                });
+              },
+            );
+            continue;
+          } catch (error) {
+            if (retryServerStarted || options?.signal?.aborted) throw error;
+            // The server is gone mid-turn; finish the rescue on the CLI path.
+            serverUnavailableFor = bin;
+            streamed = false;
+          }
+        } else {
+          // The CLI result is complete text, not a stream, so the turn no
+          // longer counts as streamed: the final assembly below reads
+          // `state.text` instead of the partially streamed visible text.
+          closeOpen();
+          streamed = false;
+        }
+        turnResult = await runOpenCodeTurn({
+          args: correctionArgs(args, capturedSessionId),
+          prompt: correctionPrompt,
+          cwd: dialect === "v2" ? sessionDir : undefined,
+          signal: options?.signal,
+          timeoutMs: turnTimeoutMs,
+          model,
+          output,
+        });
       }
-      if (state.timedOut) {
-        throw new Error(`opencode timed out after ${turnTimeoutMs}ms`);
-      }
-      if (code !== 0) {
-        throw new Error(
-          state.stderr.trim() || `opencode exited with code ${code}`,
-        );
-      }
-      if (state.error) throw new Error(state.error);
-      if (state.toolUse) {
-        throw new Error(
-          `OpenCode attempted to use its disabled native tool (${JSON.stringify(state.toolUse)}). Retry the request; Pi tools must be requested with <pi_tool_call>{"name":"...","arguments":{}}</pi_tool_call> markers.`,
-        );
-      }
+      const { state } = turnResult;
 
       const accumulatedText = state.text;
       const accumulatedThinking = state.thinking;
@@ -3567,6 +3684,7 @@ export default async function opencodePiExtension(pi: ExtensionAPI) {
             "Set OPENCODE_PI_BIN to override the opencode executable.",
             "Set OPENCODE_PI_MODELS to register a custom comma-separated model list.",
             "Set OPENCODE_PI_STREAM=0 to run OpenCode v1 turns through opencode run instead of streaming them.",
+            "Set OPENCODE_PI_TOOL_RESCUES=0 to fail immediately on disabled native tool calls instead of retrying in-session (default: 2).",
           ].join("\n"),
           "info",
         );
