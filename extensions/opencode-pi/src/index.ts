@@ -1979,18 +1979,24 @@ const V2_PERMISSION_ASK_LIMIT = 3;
  * drift apart.
  */
 function nativeToolRescues(): number {
-  const raw = Number(process.env.OPENCODE_PI_TOOL_RESCUES ?? 2);
+  const env = process.env.OPENCODE_PI_TOOL_RESCUES?.trim();
+  // An empty or blank value keeps the default: only a real 0 disables the
+  // budget, which is what the upstream contract promises.
+  if (!env) return 2;
+  const raw = Number(env);
   return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
 }
 
 /** Correction sent inside the same session after a native tool slipped through. */
 function buildNativeToolCorrection(tool: string): string {
-  const named = tool ? `the native "${tool}" tool` : "a native OpenCode tool";
   return [
-    `You invoked ${named}, which is disabled in this session: nothing from that call reaches Pi.`,
-    `If Pi must run a tool, reply with only one or more tool-call blocks separated by whitespace:`,
+    `You invoked OpenCode's native "${tool}" tool. OpenCode tools are disabled`,
+    `in this session and nothing from that call reaches Pi.`,
+    `If you need Pi to run a tool, your entire response must contain only one`,
+    `or more tool-call blocks separated by whitespace:`,
     `<pi_tool_call>{"name":"tool_name","arguments":{}}</pi_tool_call>`,
-    `Use only exact tool names from the tool list you were given. If you can answer without a tool, answer in plain text.`,
+    `Use only exact tool names from the earlier tool list. If you can answer`,
+    `without a tool, answer normally.`,
   ].join("\n");
 }
 
@@ -2817,7 +2823,9 @@ export async function runV2ServerTurn(params: {
               `/api/session/${state.sessionId}/prompt`,
               v2PromptBody(
                 buildNativeToolCorrection(
-                  typeof data.action === "string" ? data.action : "",
+                  typeof data.action === "string" && data.action
+                    ? data.action
+                    : "unknown",
                 ),
               ),
             ).catch(() => undefined);
